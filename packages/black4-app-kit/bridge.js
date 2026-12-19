@@ -23,8 +23,10 @@ export function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
   let handle = null;
   let offHandle = null;
   let offReflect = null;
+  let offService = null;
   let stopped = false;
   let cachedState = null;
+  let visit = 0;
   const listeners = new Set();
 
   const lookup = (name) => {
@@ -36,6 +38,7 @@ export function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
   };
 
   const emit = () => {
+    visit++;
     cachedState = null;
     for (const fn of listeners) {
       try {
@@ -77,6 +80,10 @@ export function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
   };
 
   connect();
+  // Buzz publishes service additions and removals on the Cordis context.
+  offService = ctx.on?.("internal/service", name => {
+    if (name === "black4App") connect();
+  });
   if (typeof ctx?.reflect?.subscribe === "function") {
     try {
       offReflect = ctx.reflect.subscribe((name) => {
@@ -91,7 +98,8 @@ export function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
     if (cachedState) return cachedState;
     if (!handle) {
       cachedState = Object.freeze({
-        hasCore: false,
+        hasCore: Boolean(provider),
+        incompatible: Boolean(provider),
         active: false,
         SignInPrompt: null,
         ...EMPTY_BRIDGE_SNAPSHOT,
@@ -113,6 +121,9 @@ export function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
     })();
     cachedState = Object.freeze({
       hasCore: true,
+      visit,
+      supportsAccessCheck: typeof handle.checkMoneyMapAccess === "function",
+      moneyMapAccess: raw.moneyMapAccess ?? null,
       active,
       SignInPrompt: handle.SignInPrompt ?? null,
       status: raw.status ?? "starting",
@@ -132,6 +143,12 @@ export function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
       return () => listeners.delete(listener);
     },
     getSnapshot,
+    async checkMoneyMapAccess(snapshot) {
+      if (snapshot !== getSnapshot() || !snapshot.active || !snapshot.supportsAccessCheck) return null;
+      const access = await handle.checkMoneyMapAccess();
+      if (snapshot !== getSnapshot() || !snapshot.activeBusinessId) return null;
+      return access === "edit" || access === "view" ? access : null;
+    },
     async call(toolName, args = {}) {
       if (!handle || !handle.active?.()) {
         throw Object.assign(new Error("Sign in to Black 4 Core to continue."), { code: "offline" });
@@ -151,6 +168,8 @@ export function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
         offReflect?.();
       } catch {}
       offReflect = null;
+      offService?.();
+      offService = null;
       detach();
       provider = null;
       cachedState = null;
