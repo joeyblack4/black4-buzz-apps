@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Packs a plugin into a stock Buzz installable JSON bundle + SHA-256 digest.
+// Packs a plugin into the exact stock Buzz installable JSON bundle (`{ manifest, code }`)
+// + SHA-256 digest for `buzz://plugin-install?id=...&url=...&sha256=...`.
 // Usage: node scripts/pack.mjs <app-name> [--out-dir dist]
 
 import { createHash } from "node:crypto";
@@ -23,19 +24,12 @@ const manifestPath = new URL(`plugins/${app.name}/manifest.json`, root);
 const pluginPath = new URL(`plugins/${app.name}/plugin.js`, root);
 
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-const pluginJs = readFileSync(pluginPath, "utf8");
+const code = readFileSync(pluginPath, "utf8");
 
-const bundle = {
-  format: "buzz-plugin-bundle/v1",
-  id: manifest.id,
-  manifest,
-  files: {
-    "manifest.json": JSON.stringify(manifest, null, 2) + "\n",
-    "plugin.js": pluginJs,
-  },
-};
+// Exact stock Buzz plugin bundle envelope (`buzzodz plugin pack` format)
+const bundle = { manifest, code };
 
-const json = JSON.stringify(bundle, null, 2) + "\n";
+const json = JSON.stringify(bundle);
 const sha256 = createHash("sha256").update(json, "utf8").digest("hex");
 
 mkdirSync(outDir, { recursive: true });
