@@ -348,12 +348,123 @@ export const MONEY_MAP_CSS = `
 .mm-node[data-dimmed="true"] {
   opacity: 0.28;
 }
-.mm-node[data-planned="true"] {
+.mm-node[data-planned="true"],
+.mm-node[data-frontier="true"] {
   border-style: dashed;
-  background: color-mix(in srgb, var(--surface-panel, #ffffff) 78%, transparent);
+  border-color: var(--border-prominent, rgba(148,163,184,0.52));
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      transparent,
+      transparent 6px,
+      rgba(148, 163, 184, 0.1) 6px,
+      rgba(148, 163, 184, 0.1) 12px
+    ),
+    color-mix(in srgb, var(--surface-panel, #ffffff) 88%, var(--surface-inset, #f1f5f9));
 }
 .mm-node[data-risk="true"] {
-  border-color: rgba(239, 68, 68, 0.42);
+  border-color: rgba(239, 68, 68, 0.48);
+  background: color-mix(in srgb, #ef4444 4.5%, var(--surface-panel, #ffffff));
+}
+.mm-node[data-attention="true"] {
+  border-color: rgba(245, 158, 11, 0.46);
+}
+.mm-node-metrics {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 5px;
+  margin-top: 8px;
+  overflow: hidden;
+}
+.mm-metric-chip {
+  font-family: var(--font-system-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-standard);
+  background: var(--surface-inset, rgba(128,128,128,0.09));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.16));
+  padding: 2px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 132px;
+}
+.mm-mode-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 5px;
+  padding: 0 5px;
+  height: 16px;
+  min-width: 16px;
+  border-radius: 999px;
+  font-family: var(--font-system-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--surface-inset, rgba(128,128,128,0.14));
+  color: var(--text-subtle);
+}
+.mm-mode-count[data-tone="risk"] {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--text-danger, #dc2626);
+}
+.mm-illum-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: rgba(34, 197, 94, 0.11);
+  color: var(--text-success, #16a34a);
+  border: 1px solid rgba(34, 197, 94, 0.25);
+  white-space: nowrap;
+}
+.mm-edge-pill {
+  cursor: pointer;
+  pointer-events: auto;
+}
+.mm-frontier-callout {
+  padding: 11px 12px;
+  border-radius: 11px;
+  border: 1px dashed var(--border-prominent, rgba(148,163,184,0.5));
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      transparent,
+      transparent 6px,
+      rgba(148, 163, 184, 0.08) 6px,
+      rgba(148, 163, 184, 0.08) 12px
+    ),
+    var(--surface-inset, rgba(128,128,128,0.06));
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-standard);
+}
+.mm-debt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--surface-inset, rgba(128,128,128,0.06));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.16));
+  border-left: 3px solid #ef4444;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.mm-debt-card[data-status="attention"] {
+  border-left-color: #f59e0b;
+}
+.mm-debt-card[data-status="retiring"] {
+  border-left-color: #f97316;
+}
+.mm-debt-card:hover {
+  border-color: var(--accent-9, #5f55fa);
+  background: var(--surface-panel, #ffffff);
 }
 .mm-node-body {
   padding: 12px 13px 11px;

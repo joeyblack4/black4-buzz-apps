@@ -47,12 +47,30 @@ export const STATUS_META = Object.freeze({
 });
 
 export const MAP_MODES = Object.freeze([
-  { id: "all", label: "All" },
-  { id: "live", label: "Live" },
+  { id: "all", label: "Full Business" },
+  { id: "attention", label: "Commercial Debt" },
+  { id: "planned", label: "We Can’t See Yet" },
+  { id: "live", label: "Verified" },
   { id: "staged", label: "Staged" },
-  { id: "attention", label: "Attention & Risks" },
-  { id: "planned", label: "Planned" },
 ]);
+
+/** True when a node represents an unconnected tool or unseen data frontier ("We can't see this yet"). */
+export function isFrontierNode(node) {
+  if (!node) return false;
+  const st = normalizeStatus(node.status);
+  return (
+    node.kind === "gap" ||
+    st === "planned" ||
+    node.connectionHealth === "disconnected" ||
+    node.connectionHealth === "disabled"
+  );
+}
+
+/** True when a node, child, or edge represents active commercial debt (risk, attention, or retiring). */
+export function isDebtStatus(rawStatus) {
+  const st = normalizeStatus(rawStatus);
+  return st === "risk" || st === "attention" || st === "retiring";
+}
 
 /** Normalize any status string (including legacy aliases) into canonical status keys. */
 export function normalizeStatus(raw) {
@@ -201,6 +219,108 @@ export function summarizeGraph(graph) {
     return sum + childAlerts;
   }, 0);
   return { nodes: nodes.length, children, connected, attention };
+}
+
+/** Check whether a node matches a Spotlight mode (used to highlight in place without hiding the rest of the business). */
+export function nodeMatchesSpotlight(node, mode) {
+  if (!node || !mode || mode === "all") return true;
+  if (mode === "planned") return isFrontierNode(node);
+  if (mode === "attention") {
+    return (
+      isDebtStatus(node.status) ||
+      (node.children || []).some((c) => isDebtStatus(c.status))
+    );
+  }
+  return (
+    matchesMode(node.status, mode) ||
+    (node.children || []).some((c) => matchesMode(c.status, mode))
+  );
+}
+
+/** Return Set of spotlighted node IDs when a Spotlight mode is active, or null for Full Business. */
+export function spotlightNodeIds(nodes, mode) {
+  if (!mode || mode === "all") return null;
+  const set = new Set();
+  for (const n of Array.isArray(nodes) ? nodes : []) {
+    if (nodeMatchesSpotlight(n, mode)) set.add(n.id);
+  }
+  return set;
+}
+
+/** Rank every commercial-debt item (risk, retiring, attention) across nodes, child items, and broken edges. */
+export function collectCommercialDebt(graph) {
+  const items = [];
+  const rank = { risk: 0, retiring: 1, attention: 2 };
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+
+  for (const n of nodes) {
+    if (isDebtStatus(n.status)) {
+      items.push({
+        id: `node:${n.id}`,
+        kind: "node",
+        nodeId: n.id,
+        childId: null,
+        edgeId: null,
+        status: normalizeStatus(n.status),
+        title: n.title,
+        subtitle: n.subtitle || n.summary || "",
+        tool: n.tool,
+        toolLabel: n.toolLabel,
+      });
+    }
+    for (const c of n.children || []) {
+      if (isDebtStatus(c.status)) {
+        items.push({
+          id: `child:${n.id}:${c.id}`,
+          kind: "child",
+          nodeId: n.id,
+          childId: c.id,
+          edgeId: null,
+          status: normalizeStatus(c.status),
+          title: c.title,
+          subtitle: c.meta || c.summary || `Inside ${n.title}`,
+          parentTitle: n.title,
+          tool: c.tool || n.tool,
+        });
+      }
+    }
+  }
+
+  for (const e of Array.isArray(graph?.edges) ? graph.edges : []) {
+    if (isDebtStatus(e.status)) {
+      const from = nodeById.get(edgeFrom(e));
+      const to = nodeById.get(edgeTo(e));
+      if (!from || !to) continue;
+      items.push({
+        id: `edge:${e.id}`,
+        kind: "edge",
+        nodeId: from.id,
+        childId: null,
+        edgeId: e.id,
+        status: normalizeStatus(e.status),
+        title: e.label || `${from.title} → ${to.title}`,
+        subtitle: `${from.title} → ${to.title}`,
+        tool: from.tool,
+      });
+    }
+  }
+
+  return items.sort(
+    (a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || a.title.localeCompare(b.title)
+  );
+}
+
+/** Illumination & frontier counts for the top-bar progress summary. */
+export function summarizeFrontiers(graph) {
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  let frontiers = 0;
+  for (const n of nodes) {
+    if (isFrontierNode(n)) frontiers += 1;
+  }
+  const lit = Math.max(0, nodes.length - frontiers);
+  const debt = collectCommercialDebt(graph).length;
+  return { total: nodes.length, lit, frontiers, debt };
 }
 
 /** Build structured plain-text reference for pasting to any local or cloud Black 4 agent. */
