@@ -108,10 +108,30 @@ export function filterNodes(nodes, { mode = "all", toolFilter = "all", search = 
   });
 }
 
+/** Resolve edge source/target node IDs across canonical (`fromNodeId`/`toNodeId`) and legacy (`from`/`to`) shapes. */
+export function edgeFrom(edge) {
+  return edge?.fromNodeId ?? edge?.from ?? null;
+}
+
+export function edgeTo(edge) {
+  return edge?.toNodeId ?? edge?.to ?? null;
+}
+
+/** Return notes for a specific node or child ID across canonical array (`notes[]`) and map (`notes{}`) shapes. */
+export function notesForTarget(notes, targetId) {
+  if (!notes || !targetId) return [];
+  if (Array.isArray(notes)) {
+    return notes.filter((n) => n && n.nodeId === targetId);
+  }
+  return Array.isArray(notes[targetId]) ? notes[targetId] : [];
+}
+
 /** Filter edges to visible endpoints and active view mode. */
 export function filterEdges(edges, visibleNodeIds, mode = "all") {
   return (Array.isArray(edges) ? edges : []).filter((e) => {
-    if (!visibleNodeIds.has(e.from) || !visibleNodeIds.has(e.to)) return false;
+    const from = edgeFrom(e);
+    const to = edgeTo(e);
+    if (!from || !to || !visibleNodeIds.has(from) || !visibleNodeIds.has(to)) return false;
     const status = normalizeStatus(e.status);
     if (mode === "live") return status === "live" || status === "risk" || status === "retiring";
     if (mode === "staged") return status === "staged";
@@ -142,8 +162,10 @@ export function collectLineage(activeFocusId, visibleNodes, visibleEdges, select
   if (!activeFocusId) return null;
   const set = new Set([activeFocusId]);
   for (const e of visibleEdges) {
-    if (e.from === activeFocusId) set.add(e.to);
-    if (e.to === activeFocusId) set.add(e.from);
+    const from = edgeFrom(e);
+    const to = edgeTo(e);
+    if (from === activeFocusId && to) set.add(to);
+    if (to === activeFocusId && from) set.add(from);
   }
   const focusNodeObj = visibleNodes.find((n) => n.id === activeFocusId);
   if (focusNodeObj?.children?.length) {
@@ -163,7 +185,12 @@ export function collectLineage(activeFocusId, visibleNodes, visibleEdges, select
 export function summarizeGraph(graph) {
   const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
   const children = nodes.reduce((sum, n) => sum + (n.children?.length || 0), 0);
-  const connected = nodes.filter((n) => n.connectionHealth === "connected" || (n.connectionId && n.connectionHealth !== "needs_reconnect" && n.connectionHealth !== "disabled")).length;
+  const connected = nodes.filter(
+    (n) =>
+      n.connectionHealth === "healthy" ||
+      n.connectionHealth === "connected" ||
+      (n.connectionId && n.connectionHealth !== "disconnected" && n.connectionHealth !== "needs_reconnect" && n.connectionHealth !== "disabled")
+  ).length;
   const attention = nodes.reduce((sum, n) => {
     const st = normalizeStatus(n.status);
     const childAlerts = (n.children || []).filter((c) => {

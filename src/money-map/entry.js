@@ -497,13 +497,15 @@ export function apply(ctx) {
     }
 
     const edgeElements = visibleEdges.map((edge) => {
-      const fromBox = layout.positions.get(edge.from);
-      const toBox = layout.positions.get(edge.to);
+      const fromId = edgeFrom(edge);
+      const toId = edgeTo(edge);
+      const fromBox = layout.positions.get(fromId);
+      const toBox = layout.positions.get(toId);
       if (!fromBox || !toBox) return null;
-      const fromNode = visibleNodes.find((n) => n.id === edge.from);
+      const fromNode = visibleNodes.find((n) => n.id === fromId);
       const coveredByChild =
-        expanded[edge.from] &&
-        (fromNode?.children || []).some((c) => (c.targetNodeIds || []).includes(edge.to));
+        expanded[fromId] &&
+        (fromNode?.children || []).some((c) => (c.targetNodeIds || []).includes(toId));
       if (coveredByChild) return null;
 
       const sameCol = Math.abs(fromBox.x - toBox.x) < 20;
@@ -512,7 +514,7 @@ export function apply(ctx) {
       const x2 = toBox.x;
       const y2 = toBox.y + Math.min(toBox.h, 128) * 0.5;
 
-      const isActive = activeFocusId && (edge.from === activeFocusId || edge.to === activeFocusId);
+      const isActive = activeFocusId && (fromId === activeFocusId || toId === activeFocusId);
       const dimmed = Boolean(activeFocusId && !isActive);
       const st = normalizeStatus(edge.status);
       const stroke = (STATUS_META[st] || STATUS_META.live).dot;
@@ -581,21 +583,21 @@ export function apply(ctx) {
       if (!selectedNode || !graph) return null;
       const target = selectedChild || selectedNode;
       const targetId = target.id;
-      const notes = graph.notes?.[targetId] || [];
+      const notes = notesForTarget(graph.notes, targetId);
       const upstream = (graph.edges || [])
-        .filter((e) => e.to === selectedNode.id)
-        .map((e) => ({ edge: e, node: (graph.nodes || []).find((n) => n.id === e.from) }))
+        .filter((e) => edgeTo(e) === selectedNode.id)
+        .map((e) => ({ edge: e, node: (graph.nodes || []).find((n) => n.id === edgeFrom(e)) }))
         .filter((x) => x.node);
       const downstream = (graph.edges || [])
-        .filter((e) => e.from === selectedNode.id)
-        .map((e) => ({ edge: e, node: (graph.nodes || []).find((n) => n.id === e.to) }))
+        .filter((e) => edgeFrom(e) === selectedNode.id)
+        .map((e) => ({ edge: e, node: (graph.nodes || []).find((n) => n.id === edgeTo(e)) }))
         .filter((x) => x.node);
 
       const hasChildren = Boolean(selectedNode.children?.length && !selectedChild);
       const attrEntries = Object.entries(target.attributes || {}).filter(([, v]) => v !== undefined && v !== null && v !== "");
       const hasAttributes = attrEntries.length > 0;
       const targetTool = resolveToolSpec(target.tool || selectedNode.tool);
-      const isPlanned = normalizeStatus(target.status) === "planned" || selectedNode.connectionHealth === "planned";
+      const isPlanned = normalizeStatus(target.status) === "planned" || selectedNode.connectionHealth === "disconnected";
 
       return h(
         "aside",
@@ -811,12 +813,12 @@ export function apply(ctx) {
                           "span",
                           { className: "mm-insp-val" },
                           selectedNode.connectionStatus ||
-                            (selectedNode.connectionHealth === "connected"
+                            (selectedNode.connectionHealth === "healthy" || selectedNode.connectionHealth === "connected"
                               ? "Connected via Black 4"
-                              : selectedNode.connectionHealth === "needs_reconnect"
-                              ? "Needs reconnect"
-                              : selectedNode.connectionHealth === "disabled"
-                              ? "Connection disabled"
+                              : selectedNode.connectionHealth === "warning" || selectedNode.connectionHealth === "needs_reconnect"
+                              ? "Needs attention / reconnect"
+                              : selectedNode.connectionHealth === "disconnected" || selectedNode.connectionHealth === "disabled"
+                              ? "Disconnected"
                               : isPlanned
                               ? "Not connected — connect tool to inspect"
                               : "Mapped in Platform Control")
@@ -996,7 +998,7 @@ export function apply(ctx) {
                         "div",
                         { style: { display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--text-metadata)" } },
                         h("span", { style: { fontWeight: 500, color: "var(--text-subtle)" } }, n.author),
-                        h("span", null, (n.at || "").slice(0, 16).replace("T", " "))
+                        h("span", null, (n.createdAt || n.at || "").slice(0, 16).replace("T", " "))
                       ),
                       h("div", { style: { fontSize: 12.5, lineHeight: 1.45, color: "var(--text-standard)" } }, n.text)
                     )
@@ -1335,7 +1337,7 @@ export function apply(ctx) {
               const hasChildren = Array.isArray(node.children) && node.children.length > 0;
               const isExpanded = Boolean(expanded[node.id]);
               const isDimmed = Boolean(connectedIds && !connectedIds.has(node.id));
-              const noteCount = (graph?.notes?.[node.id] || []).length;
+              const noteCount = notesForTarget(graph?.notes, node.id).length;
               const st = normalizeStatus(node.status);
               const t = resolveToolSpec(node.tool);
 

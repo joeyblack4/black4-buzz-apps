@@ -9,6 +9,7 @@ import {
   collectLineage,
   summarizeGraph,
   formatAgentRef,
+  notesForTarget,
 } from "../src/money-map/model.js";
 import { computeLayout } from "../src/money-map/layout.js";
 import { resolveToolSpec } from "../packages/black4-app-kit/tools.js";
@@ -32,7 +33,7 @@ describe("Money Map universal model & layout", () => {
         subtitle: "Primary acquisition",
         status: "live",
         connectionId: "conn_gads_1",
-        connectionHealth: "connected",
+        connectionHealth: "healthy",
       },
       {
         id: "store-shopify",
@@ -44,7 +45,7 @@ describe("Money Map universal model & layout", () => {
         subtitle: "Shopify Plus storefront",
         status: "live",
         connectionId: "conn_shop_1",
-        connectionHealth: "connected",
+        connectionHealth: "healthy",
         children: [
           {
             id: "flow-checkout",
@@ -83,8 +84,11 @@ describe("Money Map universal model & layout", () => {
       },
     ],
     edges: [
-      { id: "e1", from: "ads-google", to: "store-shopify", label: "UTM", status: "live" },
-      { id: "e2", from: "store-shopify", to: "erp-acumatica", label: "Orders", status: "risk" },
+      { id: "e1", fromNodeId: "ads-google", toNodeId: "store-shopify", label: "UTM", status: "live" },
+      { id: "e2", fromNodeId: "store-shopify", toNodeId: "erp-acumatica", label: "Orders", status: "risk" },
+    ],
+    notes: [
+      { id: "n1", nodeId: "erp-acumatica", author: "Alex", createdAt: "2026-12-19T00:00:00Z", text: "Sync lag observed" },
     ],
   };
 
@@ -129,5 +133,6 @@ describe("Money Map universal model & layout", () => {
     const ref = formatAgentRef(sampleGraph, sampleGraph.nodes[2], null, "Acumatica ERP");
     assert.match(ref, /businessId: biz_meadowlark/);
     assert.match(ref, /externalId: ACU-42/);
+    assert.equal(notesForTarget(sampleGraph.notes, "erp-acumatica").length, 1);
   });
 });
