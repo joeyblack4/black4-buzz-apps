@@ -680,9 +680,9 @@ const STATUS_META = Object.freeze({
 
 const MAP_MODES = Object.freeze([
   { id: "all", label: "Full Business" },
-  { id: "attention", label: "Commercial Debt" },
+  { id: "attention", label: "Decisions" },
   { id: "planned", label: "We Can’t See Yet" },
-  { id: "live", label: "Verified" },
+  { id: "live", label: "Live" },
   { id: "staged", label: "Staged" },
 ]);
 
@@ -748,6 +748,7 @@ function filterNodes(nodes, { mode = "all", toolFilter = "all", search = "" } = 
         n.externalId,
         n.connectionId,
         n.summary,
+        ...Object.values(n.attributes || {}),
         ...(n.children || []).map((c) => `${c.title || ""} ${c.externalId || ""} ${c.meta || ""} ${c.summary || ""}`),
       ]
         .join(" ")
@@ -960,13 +961,57 @@ function formatAgentRef(graph, node, child, toolName) {
   const target = child || node;
   const parts = [
     `businessId: ${graph.businessId}`,
-    `nodeId: ${target.id}`,
+    `mapKey: ${graph.mapKey || "primary"}`,
+    `nodeId: ${node.id}`,
+    `revision: ${graph.revision ?? "unknown"}`,
   ];
-  if (child && node?.id) parts.push(`parentId: ${node.id}`);
+  if (child && node?.id) parts.push(`childId: ${child.id}`);
   if (target.externalId) parts.push(`externalId: ${target.externalId}`);
   if (node?.connectionId) parts.push(`connectionId: ${node.connectionId}`);
   parts.push(`status: ${normalizeStatus(target.status)}`);
   return `[Money Map · ${graph.businessName || graph.businessId}] ${target.title} (${toolName || target.tool}, ${parts.join(", ")})`;
+}
+
+// A route is an ordered reading guide. Only an explicit edge establishes a handoff.
+// Derive it from the current, permission-filtered response on every read.
+function mapRoutes(graph) {
+  const routes = new Map();
+  for (const node of graph?.nodes || []) {
+    for (const [key, order] of Object.entries(node.attributes || {})) {
+      if (!key.startsWith("Path / ") || !Number.isFinite(order)) continue;
+      const label = key.slice(7).trim();
+      if (!label) continue;
+      if (!routes.has(label)) routes.set(label, []);
+      routes.get(label).push({ node, order });
+    }
+  }
+  return [...routes].map(([label, list]) => ({
+    label, steps: list.sort((a,b) => a.order - b.order).map(s => s.node)
+  })).sort((a,b) => b.steps.length - a.steps.length);
+}
+
+// Attach child flags and inbound exceptions to the decision at their destination.
+// Use the parent id unless the operator explicitly grouped related causes.
+function mapDecisions(graph) {
+  const nodes = new Map((graph?.nodes || []).map(n => [n.id,n]));
+  const destinations = new Map((graph?.edges || []).map(e => [e.id,edgeTo(e)]));
+  const groups = new Map();
+  for (const item of collectCommercialDebt(graph)) {
+    const node = nodes.get(item.edgeId ? destinations.get(item.edgeId) : item.nodeId);
+    if (!node) continue;
+    const decision = String(node.attributes?.Decision || "").trim();
+    const id = decision ? "decision:" + decision : "object:" + node.id;
+    if (!groups.has(id)) groups.set(id, {
+      id, title: decision || node.title, status: item.status, members: new Map(),
+      priority: Infinity, count: 0
+    });
+    const group = groups.get(id);
+    group.members.set(node.id, node);
+    group.count++;
+    const priority = node.attributes?.Priority;
+    if (Number.isFinite(priority)) group.priority = Math.min(group.priority, priority);
+  }
+  return [...groups.values()].sort((a,b) => a.priority - b.priority);
 }
 
 // ---- src/money-map/layout.js ----
@@ -1156,6 +1201,46 @@ function computeLayout(lanes, nodes, expandedMap = {}) {
   const laneCount = Math.max(1, effectiveLanes.length);
   const totalW = 28 + laneCount * (CARD_W + COL_GAP + COL_PAD_X * 2) - COL_GAP + 110;
   return { positions, childPorts, stageBoxes, worldW: totalW, worldH: maxH };
+}
+
+// Lay a single trace out in reading order, wrapping down at the end of each
+// row. Keep the full swimlanes for branches and the integration inventory.
+function traceLayout(nodes, expanded) {
+  const layout = computeLayout([], nodes, expanded);
+  const cols = Math.min(3, Math.max(1, nodes.length));
+  let y = 18;
+  for (let i=0; i<nodes.length; i+=cols) {
+    const row = i / cols;
+    let height = 0;
+    nodes.slice(i, i+cols).forEach((node, j) => {
+      const box = layout.positions.get(node.id);
+      const col = row % 2 ? cols-1-j : j;
+      const x = 16 + col * (CARD_W+62);
+      if (box.isExpanded) for (const child of node.children) {
+        const port = layout.childPorts.get(child.id);
+        if (port) {
+          port.y += y-box.y;
+          port.xOut += x-box.x;
+          port.xIn += x-box.x;
+        }
+      }
+      Object.assign(box,{x,y,col,row,step:i+j+1});
+      height = Math.max(height,box.h);
+    });
+    y += height + 42;
+  }
+  return {...layout, stageBoxes:[], worldW:cols*(CARD_W+62)-30, worldH:y};
+}
+
+function traceEdge(a,b) {
+  const vertical = a.col === b.col;
+  const forward = b.col > a.col;
+  const x = a.x + (vertical ? a.w/2 : forward ? a.w : 0);
+  const y = a.y + (vertical ? a.h : 60);
+  const endX = b.x + (vertical ? b.w/2 : forward ? 0 : b.w);
+  const endY = b.y + (vertical ? 0 : 60);
+  return {d:`M ${x} ${y} L ${endX} ${endY}`, endX,endY,
+    labelX:(x+endX)/2,labelY:(y+endY)/2,arrow:vertical ? "↓" : forward ? "→" : "←"};
 }
 
 // ---- src/money-map/styles.js ----
@@ -1942,6 +2027,35 @@ const MONEY_MAP_CSS = `
   flex-direction: column;
   gap: 4px;
 }
+.mm-route, .mm-jumps {
+  display:flex; align-items:center; gap:5px; flex-wrap:wrap;
+}
+.mm-route {
+  flex:none; max-height:18vh; overflow:auto; padding:8px 14px;
+  border-bottom:1px solid var(--border-standard,#ddd);
+  background:var(--surface-panel,#fff);
+}
+.mm-route button,.mm-route select {
+  appearance:auto; background:transparent; color:inherit; cursor:pointer;
+  font:inherit; font-size:12px; font-weight:500; padding:5px 7px;
+  border:1px solid transparent; border-radius:6px; max-width:100%;
+}
+.mm-route select {border-color:var(--border-standard,#ddd); margin-right:5px}
+.mm-route option {background:var(--surface-panel,#fff);color:var(--text-standard,#18181b)}
+.mm-route .mm-handoff {color:var(--text-link,#347cca);font-weight:700}
+.mm-route button:hover,.mm-route button[aria-pressed=true] {
+  background:color-mix(in srgb,var(--accent-9,#3278dd) 13%,transparent);
+  border-color:var(--accent-9,#3278dd);
+}
+.mm-evidence,.mm-decision {display:grid;gap:9px;font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+.mm-evidence > div:not(.mm-jumps) {display:grid;grid-template-columns:28% 1fr;gap:10px}
+.mm-evidence strong,.mm-decision small {display:block;font-size:12px;color:var(--text-subtle,#616974);font-weight:500}
+.mm-evidence {padding-bottom:14px;border-bottom:1px solid var(--border-standard,#ddd)}
+.mm-decision {margin-bottom:14px}
+
+.mm-step-number {color:var(--text-link,#3073c4); font-size:13px; font-variant-numeric:tabular-nums}
+.mm-canvas-viewport[data-tracing="true"] .mm-node-title {font-size:16px;font-weight:600;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.mm-canvas-viewport[data-tracing="true"] .mm-node-sub {font-size:13px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 `;
 
 // ---- src/money-map/entry.js ----
@@ -2164,6 +2278,7 @@ export function apply(ctx) {
     const [notice, setNotice] = useState(null);
 
     const [mode, setMode] = useState("all");
+    const [path, setPath] = useState(null);
     const [toolFilter, setToolFilter] = useState("all");
     const [search, setSearch] = useState("");
     const [selected, setSelected] = useState(null);
@@ -2207,7 +2322,10 @@ export function apply(ctx) {
               if (n.defaultExpanded) initExp[n.id] = true;
             }
             setExpanded(initExp);
-            setSelected(data.nodes?.[0] ? { nodeId: data.nodes[0].id, childId: null } : null);
+            const start = mapRoutes(data)[0];
+            setPath(start?.label || null);
+            const first = start?.steps[0] || data.nodes[0];
+            setSelected(first ? { nodeId: first.id, childId: null } : null);
             setSelectedEdgeId(null);
             setDebtQueueOpen(false);
             setUserFocused(false);
@@ -2231,11 +2349,19 @@ export function apply(ctx) {
       return () => { ++loadSeqRef.current; };
     }, [businessId, mapKey, loadMap]);
 
+    useEffect(() => setDraftNote(""), [selected?.nodeId, selected?.childId]);
+    const routes = useMemo(() => mapRoutes(graph), [graph]);
+    const route = routes.find(r => r.label === path);
+    const clearScope = () => {
+      setPath(null);
+      setSearch("");
+      setToolFilter("all");
+    };
     // Single-view canvas: keep the full business visible and spotlight by mode instead of hiding nodes.
     // Tool filter and search still narrow the canvas when explicitly used.
     const visibleNodes = useMemo(
-      () => filterNodes(graph?.nodes, { mode: "all", toolFilter, search }),
-      [graph?.nodes, toolFilter, search]
+      () => filterNodes(route?.steps || graph?.nodes, { mode: "all", toolFilter, search }),
+      [graph?.nodes, route, toolFilter, search]
     );
 
     const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
@@ -2250,12 +2376,12 @@ export function apply(ctx) {
       [visibleNodes, mode]
     );
 
-    const debtItems = useMemo(() => collectCommercialDebt(graph), [graph]);
+    const debtItems = useMemo(() => mapDecisions(graph), [graph]);
     const frontierSummary = useMemo(() => summarizeFrontiers(graph), [graph]);
 
     const layout = useMemo(
-      () => computeLayout(graph?.lanes, visibleNodes, expanded),
-      [graph?.lanes, visibleNodes, expanded]
+      () => route ? traceLayout(visibleNodes, expanded) : computeLayout(graph?.lanes?.filter(l => visibleNodes.some(n => n.laneId === l.id)), visibleNodes, expanded),
+      [graph?.lanes, visibleNodes, expanded, route]
     );
 
     const fitToView = useCallback(() => {
@@ -2273,17 +2399,18 @@ export function apply(ctx) {
     }, [layout.worldW, layout.worldH]);
 
     useEffect(() => {
-      const key = graph ? `${graph.businessId}:${graph.mapKey}` : null;
+      const key = graph ? JSON.stringify([graph.businessId, graph.mapKey, path, search, toolFilter]) : null;
       if (key && fitBusinessRef.current !== key && viewportRef.current) {
         fitBusinessRef.current = key;
         const id = requestAnimationFrame(() => fitToView());
         return () => cancelAnimationFrame(id);
       }
-    }, [graph, fitToView]);
+    }, [graph, fitToView, path, search, toolFilter]);
 
     const focusNode = useCallback(
       (nodeId, childId = null) => {
         const box = layout.positions.get(nodeId);
+        if (!box) clearScope();
         const el = viewportRef.current;
         setSelected({ nodeId, childId });
         setSelectedEdgeId(null);
@@ -2428,6 +2555,7 @@ export function apply(ctx) {
           businessId,
           mapKey,
           action: "sync_connections",
+          expectedRevision: graph.revision,
         });
         setNotice(res?.summary || "Synced live Black 4 connections.");
         await loadMap(businessId, mapKey, { preserveSelection: true });
@@ -2440,7 +2568,7 @@ export function apply(ctx) {
 
     const handleAddNote = async () => {
       const text = draftNote.trim();
-      const targetId = selected?.childId || selected?.nodeId;
+      const targetId = selected?.nodeId;
       if (!canEdit || appClient.getSnapshot() !== bridge || !text || !targetId || !businessId || savingNote) return;
       setSavingNote(true);
       try {
@@ -2449,7 +2577,8 @@ export function apply(ctx) {
           mapKey,
           action: "add_note",
           nodeId: targetId,
-          noteText: text,
+          expectedRevision: graph.revision,
+          noteText: selectedChild ? `[${selectedChild.id}] ${text}` : text,
         });
         setDraftNote("");
         await loadMap(businessId, mapKey, { preserveSelection: true });
@@ -2537,7 +2666,8 @@ export function apply(ctx) {
         (fromNode?.children || []).some((c) => (c.targetNodeIds || []).includes(toId));
       if (coveredByChild) continue;
 
-      const geo = routeEdgeGeometry(fromBox, toBox);
+      if (route && toBox.step !== fromBox.step+1) continue;
+      const geo = route ? traceEdge(fromBox, toBox) : routeEdgeGeometry(fromBox, toBox);
       const st = normalizeStatus(edge.status);
       const isFrontierEdge = edge.kind === "gap" || st === "planned" || isFrontierNode(toNode);
       const isSelectedEdge = selectedEdgeId === edge.id;
@@ -2595,9 +2725,9 @@ export function apply(ctx) {
       const showPill = Boolean(
         edge.label && (isActive || isSelectedEdge || isDebtStatus(edge.status) || isFrontierEdge || cam.scale >= 0.72)
       );
-      if (showPill) {
-        const pillText = edge.label.length > 26 ? `${edge.label.slice(0, 25)}…` : edge.label;
-        const pillW = Math.min(184, Math.max(54, pillText.length * 6.2 + 18));
+      if (showPill || route) {
+        const pillText = route ? (isFrontierEdge ? "?" : geo.arrow) : edge.label.length > 26 ? `${edge.label.slice(0, 25)}…` : edge.label;
+        const pillW = route ? 25 : Math.min(184, Math.max(54, pillText.length * 6.2 + 18));
         edgePillElements.push(
           h(
             "g",
@@ -2631,7 +2761,7 @@ export function apply(ctx) {
                 x: 0,
                 y: 3.5,
                 textAnchor: "middle",
-                fontSize: 10,
+                fontSize: route ? 14 : 10,
                 fontWeight: st === "risk" ? 600 : 500,
                 fill: st === "risk" ? "var(--text-danger, #dc2626)" : "var(--text-standard, #18181b)",
               },
@@ -2645,6 +2775,28 @@ export function apply(ctx) {
     // -----------------------------------------------------------------------
     // Generic Data-Driven Inspector Drawer (Debt Queue, Edge, Frontier, Node)
     // -----------------------------------------------------------------------
+    function openCore(tab, item) {
+      if (appClient.getSnapshot() !== bridge) return deny();
+      if (!appClient.openWorkspace({ businessId, tab, item })) {
+        setNotice("This Core version or account cannot open that section. Check the selected business and access in Core.");
+      }
+    }
+
+    function evidence(node) {
+      const attrs = node?.attributes || {};
+      const fields = ["Owner", "Expected", "Evidence basis", "Checked", "Missing", "Next check", "Job", "Baseline", "Outcome"];
+      const source = graph.availableConnections?.find(c => c.connectionId === node?.connectionId);
+      return h("div", { className: "mm-evidence" },
+        fields.filter(k => attrs[k]).map(k => h("div", { key: k },
+          h("strong", null, k), h("span", null, String(attrs[k])))),
+        source && h("div", null, h("strong", null, "Account"),
+          h("span", null, [source.displayName, source.health, source.accessLevel?.replaceAll("_"," ")].filter(Boolean).join(" · "))),
+        h("div", { className: "mm-jumps" },
+          h("button", { type: "button", className: "mm-btn", onClick: () => openCore("tools", node.connectionId) }, "Tools"),
+          h("button", { type: "button", className: "mm-btn", onClick: () => openCore("data") }, "Data health"),
+          attrs["Job ID"] && h("button", { type: "button", className: "mm-btn", onClick: () => openCore("jobs", attrs["Job ID"]) }, "Jobs")));
+    }
+
     function renderInspector() {
       if (!graph) return null;
 
@@ -2661,8 +2813,8 @@ export function apply(ctx) {
               h(
                 "div",
                 null,
-                h("div", { style: { fontSize: 11, color: "var(--text-danger, #dc2626)", fontWeight: 600 } }, "COMMERCIAL DEBT & LEAKS"),
-                h("div", { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", marginTop: 2 } }, `${debtItems.length} item${debtItems.length === 1 ? "" : "s"} to beat on`)
+                h("div", { style: { fontSize: 11, color: "var(--text-danger, #dc2626)", fontWeight: 600 } }, "DECISIONS"),
+                h("div", { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", marginTop: 2 } }, `${debtItems.length} questions to investigate`)
               ),
               h(
                 "button",
@@ -2689,34 +2841,13 @@ export function apply(ctx) {
               : h(
                   "div",
                   { style: { display: "flex", flexDirection: "column", gap: 8 } },
-                  debtItems.map((item) =>
-                    h(
-                      "button",
-                      {
-                        key: item.id,
-                        type: "button",
-                        className: "mm-debt-card",
-                        "data-status": item.status,
-                        onClick: () => {
-                          if (item.kind === "edge") {
-                            focusEdge(item.edgeId);
-                          } else {
-                            if (item.childId) toggleExpand(item.nodeId, true);
-                            focusNode(item.nodeId, item.childId);
-                          }
-                        },
-                      },
-                      h(
-                        "div",
-                        { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 } },
-                        h("span", { style: { fontSize: 12.5, fontWeight: 600, color: "var(--text-standard)" } }, item.title),
-                        h(StatusPill, { status: item.status, compact: true })
-                      ),
-                      item.subtitle
-                        ? h("div", { style: { fontSize: 11.5, color: "var(--text-subtle)", lineHeight: 1.4 } }, item.subtitle)
-                        : null
-                    )
-                  )
+                  debtItems.map(item => h("section", { key: item.id, className: "mm-decision" },
+                    h("strong", null, item.title),
+                    h("small", null, `${item.count} flag${item.count === 1 ? "" : "s"} · ${item.members.size} linked card${item.members.size === 1 ? "" : "s"}`),
+                    [...item.members.values()].map(node => h("button", {
+                      key: node.id, type: "button", className: "mm-debt-card",
+                      "data-status": item.status, onClick: () => focusNode(node.id)
+                    }, node.title, h("small", null, node.subtitle)))))
                 )
           )
         );
@@ -2770,11 +2901,14 @@ export function apply(ctx) {
               : h(
                   "p",
                   { style: { margin: 0, fontSize: 13, lineHeight: 1.5, color: "var(--text-standard)" } },
-                  edge.summary || `Verified handoff from ${fromNode?.title || "source"} to ${toNode?.title || "destination"}.`
+                  edge.summary || `Recorded link from ${fromNode?.title || "source"} to ${toNode?.title || "destination"}.`
                 ),
             h(
               "div",
               null,
+              toNode && h("div", null,
+                h("div", { className: "mm-insp-section-title" }, "Receiving step"),
+                evidence(toNode)),
               h("div", { className: "mm-insp-section-title" }, "Endpoints"),
               h(
                 "div",
@@ -2802,7 +2936,10 @@ export function apply(ctx) {
       if (!selectedNode) return null;
       const target = selectedChild || selectedNode;
       const targetId = target.id;
-      const notes = notesForTarget(graph.notes, targetId);
+      const notes = selectedChild
+        ? [...notesForTarget(graph.notes, targetId), ...notesForTarget(graph.notes, selectedNode.id)
+            .filter(n => n.text?.startsWith(`[${targetId}] `))]
+        : notesForTarget(graph.notes, targetId);
       const upstream = (graph.edges || [])
         .filter((e) => edgeTo(e) === selectedNode.id)
         .map((e) => ({ edge: e, node: (graph.nodes || []).find((n) => n.id === edgeFrom(e)) }))
@@ -2995,6 +3132,7 @@ export function apply(ctx) {
                     { style: { margin: 0, fontSize: 13, lineHeight: 1.5, color: "var(--text-standard)" } },
                     target.summary || selectedNode.subtitle || "No description recorded yet."
                   ),
+              !selectedChild && evidence(selectedNode),
               h(
                 "div",
                 null,
@@ -3285,8 +3423,8 @@ export function apply(ctx) {
               frontierSummary.total > 0
                 ? h(
                     "span",
-                    { className: "mm-illum-pill", title: "Illuminated systems vs unseen frontiers" },
-                    `${frontierSummary.lit}/${frontierSummary.total} lit up`
+                    { className: "mm-illum-pill", title: "Saved map revision" },
+                    `Rev ${graph.revision ?? 0}`
                   )
                 : null
             ),
@@ -3295,7 +3433,7 @@ export function apply(ctx) {
               { className: "mm-sub" },
               loading && !graph
                 ? "Loading live map from Platform Control…"
-                : `${counts.nodes} systems · ${counts.children} nested items · ${frontierSummary.debt} commercial debt · ${frontierSummary.frontiers} unseen frontier${frontierSummary.frontiers === 1 ? "" : "s"}${graph?.persisted === false ? " · starter map" : ""}`
+                : `${counts.nodes} cards · ${counts.children} details · ${graph?.edges?.length || 0} links${graph?.persisted === false ? " · starter map" : ""}`
             )
           )
         ),
@@ -3306,7 +3444,7 @@ export function apply(ctx) {
           { className: "mm-seg", role: "tablist", "aria-label": "Map spotlight" },
           MAP_MODES.map((m) => {
             const badgeCount =
-              m.id === "attention" ? frontierSummary.debt : m.id === "planned" ? frontierSummary.frontiers : 0;
+              m.id === "attention" ? debtItems.length : m.id === "planned" ? frontierSummary.frontiers : 0;
             return h(
               "button",
               {
@@ -3317,6 +3455,7 @@ export function apply(ctx) {
                 className: "mm-seg-btn",
                 "data-active": mode === m.id,
                 onClick: () => {
+                  clearScope();
                   setMode(m.id);
                   setUserFocused(false);
                   setSelectedEdgeId(null);
@@ -3360,7 +3499,7 @@ export function apply(ctx) {
               type: "text",
               placeholder: "Find system, flow, ID…",
               value: search,
-              onChange: (e) => setSearch(e.target.value),
+              onChange: (e) => { setPath(null); setSearch(e.target.value); },
               onKeyDown: (e) => {
                 if (e.key === "Enter" && visibleNodes[0]) focusNode(visibleNodes[0].id);
                 if (e.key === "Escape") setSearch("");
@@ -3458,7 +3597,7 @@ export function apply(ctx) {
               type: "button",
               className: "mm-tool-chip",
               "data-active": toolFilter === "all",
-              onClick: () => setToolFilter("all"),
+              onClick: clearScope,
               style: { paddingLeft: 10 },
             },
             "All tools"
@@ -3472,7 +3611,7 @@ export function apply(ctx) {
                 type: "button",
                 className: "mm-tool-chip",
                 "data-active": toolFilter === toolId,
-                onClick: () => setToolFilter((curr) => (curr === toolId ? "all" : toolId)),
+                onClick: () => { setPath(null); setToolFilter((curr) => (curr === toolId ? "all" : toolId)); },
               },
               h(ToolBadge, { toolId, small: true }),
               h("span", null, t.name),
@@ -3489,6 +3628,35 @@ export function apply(ctx) {
           : null
       ),
 
+      routes.length > 0 && h("nav", { className: "mm-route", "aria-label": "Business paths" },
+        h("select", {
+          "aria-label": "Trace a path", value: route?.label || "",
+          onChange: e => {
+            const next = routes.find(r => r.label === e.target.value);
+            clearScope();
+            setPath(next?.label || null);
+            setDebtQueueOpen(false);
+            setSelectedEdgeId(null);
+            setMode("all");
+            setUserFocused(false);
+            setExpanded({});
+            setSelected(next ? { nodeId: next.steps[0].id } : null);
+            setInspectorTab("overview");
+          }
+        }, h("option", { value: "" }, "All paths"),
+          routes.map(r => h("option", { key: r.label, value: r.label }, r.label))),
+        !route && h("span", null, "Choose a path to trace the steps. Each ? marks a gap."),
+        route?.steps.map((node,i,steps) => {
+          const link = i && graph.edges?.find(e => edgeFrom(e) === steps[i-1].id && edgeTo(e) === node.id);
+          return h(React.Fragment, { key: node.id },
+            i > 0 && (link ? h("button", { type: "button", className: "mm-handoff",
+              title: link.summary || link.label, "aria-label": "Inspect handoff to " + node.title,
+              onClick: () => focusEdge(link.id) }, link.kind === "gap" || link.status === "planned" ? "?" : "→")
+              : h("span", { title: "No direct link recorded" }, "⋯")),
+            h("button", { type: "button", className: "mm-step", "aria-pressed": selected?.nodeId === node.id,
+              onClick: () => focusNode(node.id) }, node.attributes["Short label"] || node.title));
+        })),
+
       // Workspace Split: Infinite Canvas + Inspector Drawer
       h(
         "div",
@@ -3498,6 +3666,7 @@ export function apply(ctx) {
           {
             ref: viewportRef,
             className: "mm-canvas-viewport",
+            "data-tracing": Boolean(route),
             "data-panning": panning,
             onPointerDown: onPointerDownCanvas,
             onPointerMove: onPointerMoveCanvas,
@@ -3616,6 +3785,7 @@ export function apply(ctx) {
                     h(
                       "div",
                       { className: "mm-node-tool" },
+                      route && h("strong", { className: "mm-step-number" }, String(box.step).padStart(2,"0")),
                       h(ToolBadge, { toolId: node.tool }),
                       h("span", { className: "mm-node-tool-label" }, isFrontier ? "WE CAN’T SEE THIS YET" : node.toolLabel || t.name)
                     ),
@@ -3643,8 +3813,10 @@ export function apply(ctx) {
                     { className: "mm-node-meta" },
                     node.externalId
                       ? h("span", { className: "mm-mono-chip", title: node.externalId }, node.externalId)
+                      : node.attributes?.Owner
+                      ? h("span", { className: "mm-mono-chip" }, node.attributes.Owner)
                       : node.connectionId
-                      ? h("span", { className: "mm-mono-chip", title: node.connectionId }, node.connectionId)
+                      ? h("span", { className: "mm-mono-chip", title: node.connectionId }, node.connectionHealth || "Unknown")
                       : h("span"),
                     noteCount > 0 ? h("span", { className: "mm-note-badge" }, `${noteCount} note${noteCount > 1 ? "s" : ""}`) : null
                   )
@@ -3718,7 +3890,7 @@ export function apply(ctx) {
           ),
 
           // Bottom-left Interactive Minimap + Legend
-          h(
+          !route && h(
             "div",
             { className: "mm-hud-bottom" },
             h(

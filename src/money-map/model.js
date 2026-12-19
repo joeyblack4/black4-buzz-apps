@@ -48,9 +48,9 @@ export const STATUS_META = Object.freeze({
 
 export const MAP_MODES = Object.freeze([
   { id: "all", label: "Full Business" },
-  { id: "attention", label: "Commercial Debt" },
+  { id: "attention", label: "Decisions" },
   { id: "planned", label: "We Can’t See Yet" },
-  { id: "live", label: "Verified" },
+  { id: "live", label: "Live" },
   { id: "staged", label: "Staged" },
 ]);
 
@@ -116,6 +116,7 @@ export function filterNodes(nodes, { mode = "all", toolFilter = "all", search = 
         n.externalId,
         n.connectionId,
         n.summary,
+        ...Object.values(n.attributes || {}),
         ...(n.children || []).map((c) => `${c.title || ""} ${c.externalId || ""} ${c.meta || ""} ${c.summary || ""}`),
       ]
         .join(" ")
@@ -328,11 +329,55 @@ export function formatAgentRef(graph, node, child, toolName) {
   const target = child || node;
   const parts = [
     `businessId: ${graph.businessId}`,
-    `nodeId: ${target.id}`,
+    `mapKey: ${graph.mapKey || "primary"}`,
+    `nodeId: ${node.id}`,
+    `revision: ${graph.revision ?? "unknown"}`,
   ];
-  if (child && node?.id) parts.push(`parentId: ${node.id}`);
+  if (child && node?.id) parts.push(`childId: ${child.id}`);
   if (target.externalId) parts.push(`externalId: ${target.externalId}`);
   if (node?.connectionId) parts.push(`connectionId: ${node.connectionId}`);
   parts.push(`status: ${normalizeStatus(target.status)}`);
   return `[Money Map · ${graph.businessName || graph.businessId}] ${target.title} (${toolName || target.tool}, ${parts.join(", ")})`;
+}
+
+// A route is an ordered reading guide. Only an explicit edge establishes a handoff.
+// Derive it from the current, permission-filtered response on every read.
+export function mapRoutes(graph) {
+  const routes = new Map();
+  for (const node of graph?.nodes || []) {
+    for (const [key, order] of Object.entries(node.attributes || {})) {
+      if (!key.startsWith("Path / ") || !Number.isFinite(order)) continue;
+      const label = key.slice(7).trim();
+      if (!label) continue;
+      if (!routes.has(label)) routes.set(label, []);
+      routes.get(label).push({ node, order });
+    }
+  }
+  return [...routes].map(([label, list]) => ({
+    label, steps: list.sort((a,b) => a.order - b.order).map(s => s.node)
+  })).sort((a,b) => b.steps.length - a.steps.length);
+}
+
+// Attach child flags and inbound exceptions to the decision at their destination.
+// Use the parent id unless the operator explicitly grouped related causes.
+export function mapDecisions(graph) {
+  const nodes = new Map((graph?.nodes || []).map(n => [n.id,n]));
+  const destinations = new Map((graph?.edges || []).map(e => [e.id,edgeTo(e)]));
+  const groups = new Map();
+  for (const item of collectCommercialDebt(graph)) {
+    const node = nodes.get(item.edgeId ? destinations.get(item.edgeId) : item.nodeId);
+    if (!node) continue;
+    const decision = String(node.attributes?.Decision || "").trim();
+    const id = decision ? "decision:" + decision : "object:" + node.id;
+    if (!groups.has(id)) groups.set(id, {
+      id, title: decision || node.title, status: item.status, members: new Map(),
+      priority: Infinity, count: 0
+    });
+    const group = groups.get(id);
+    group.members.set(node.id, node);
+    group.count++;
+    const priority = node.attributes?.Priority;
+    if (Number.isFinite(priority)) group.priority = Math.min(group.priority, priority);
+  }
+  return [...groups.values()].sort((a,b) => a.priority - b.priority);
 }

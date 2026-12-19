@@ -185,3 +185,43 @@ export function computeLayout(lanes, nodes, expandedMap = {}) {
   const totalW = 28 + laneCount * (CARD_W + COL_GAP + COL_PAD_X * 2) - COL_GAP + 110;
   return { positions, childPorts, stageBoxes, worldW: totalW, worldH: maxH };
 }
+
+// Lay a single trace out in reading order, wrapping down at the end of each
+// row. Keep the full swimlanes for branches and the integration inventory.
+export function traceLayout(nodes, expanded) {
+  const layout = computeLayout([], nodes, expanded);
+  const cols = Math.min(3, Math.max(1, nodes.length));
+  let y = 18;
+  for (let i=0; i<nodes.length; i+=cols) {
+    const row = i / cols;
+    let height = 0;
+    nodes.slice(i, i+cols).forEach((node, j) => {
+      const box = layout.positions.get(node.id);
+      const col = row % 2 ? cols-1-j : j;
+      const x = 16 + col * (CARD_W+62);
+      if (box.isExpanded) for (const child of node.children) {
+        const port = layout.childPorts.get(child.id);
+        if (port) {
+          port.y += y-box.y;
+          port.xOut += x-box.x;
+          port.xIn += x-box.x;
+        }
+      }
+      Object.assign(box,{x,y,col,row,step:i+j+1});
+      height = Math.max(height,box.h);
+    });
+    y += height + 42;
+  }
+  return {...layout, stageBoxes:[], worldW:cols*(CARD_W+62)-30, worldH:y};
+}
+
+export function traceEdge(a,b) {
+  const vertical = a.col === b.col;
+  const forward = b.col > a.col;
+  const x = a.x + (vertical ? a.w/2 : forward ? a.w : 0);
+  const y = a.y + (vertical ? a.h : 60);
+  const endX = b.x + (vertical ? b.w/2 : forward ? 0 : b.w);
+  const endY = b.y + (vertical ? 0 : 60);
+  return {d:`M ${x} ${y} L ${endX} ${endY}`, endX,endY,
+    labelX:(x+endX)/2,labelY:(y+endY)/2,arrow:vertical ? "↓" : forward ? "→" : "←"};
+}

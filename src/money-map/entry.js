@@ -217,6 +217,7 @@ export function apply(ctx) {
     const [notice, setNotice] = useState(null);
 
     const [mode, setMode] = useState("all");
+    const [path, setPath] = useState(null);
     const [toolFilter, setToolFilter] = useState("all");
     const [search, setSearch] = useState("");
     const [selected, setSelected] = useState(null);
@@ -260,7 +261,10 @@ export function apply(ctx) {
               if (n.defaultExpanded) initExp[n.id] = true;
             }
             setExpanded(initExp);
-            setSelected(data.nodes?.[0] ? { nodeId: data.nodes[0].id, childId: null } : null);
+            const start = mapRoutes(data)[0];
+            setPath(start?.label || null);
+            const first = start?.steps[0] || data.nodes[0];
+            setSelected(first ? { nodeId: first.id, childId: null } : null);
             setSelectedEdgeId(null);
             setDebtQueueOpen(false);
             setUserFocused(false);
@@ -284,11 +288,19 @@ export function apply(ctx) {
       return () => { ++loadSeqRef.current; };
     }, [businessId, mapKey, loadMap]);
 
+    useEffect(() => setDraftNote(""), [selected?.nodeId, selected?.childId]);
+    const routes = useMemo(() => mapRoutes(graph), [graph]);
+    const route = routes.find(r => r.label === path);
+    const clearScope = () => {
+      setPath(null);
+      setSearch("");
+      setToolFilter("all");
+    };
     // Single-view canvas: keep the full business visible and spotlight by mode instead of hiding nodes.
     // Tool filter and search still narrow the canvas when explicitly used.
     const visibleNodes = useMemo(
-      () => filterNodes(graph?.nodes, { mode: "all", toolFilter, search }),
-      [graph?.nodes, toolFilter, search]
+      () => filterNodes(route?.steps || graph?.nodes, { mode: "all", toolFilter, search }),
+      [graph?.nodes, route, toolFilter, search]
     );
 
     const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
@@ -303,12 +315,12 @@ export function apply(ctx) {
       [visibleNodes, mode]
     );
 
-    const debtItems = useMemo(() => collectCommercialDebt(graph), [graph]);
+    const debtItems = useMemo(() => mapDecisions(graph), [graph]);
     const frontierSummary = useMemo(() => summarizeFrontiers(graph), [graph]);
 
     const layout = useMemo(
-      () => computeLayout(graph?.lanes, visibleNodes, expanded),
-      [graph?.lanes, visibleNodes, expanded]
+      () => route ? traceLayout(visibleNodes, expanded) : computeLayout(graph?.lanes?.filter(l => visibleNodes.some(n => n.laneId === l.id)), visibleNodes, expanded),
+      [graph?.lanes, visibleNodes, expanded, route]
     );
 
     const fitToView = useCallback(() => {
@@ -326,17 +338,18 @@ export function apply(ctx) {
     }, [layout.worldW, layout.worldH]);
 
     useEffect(() => {
-      const key = graph ? `${graph.businessId}:${graph.mapKey}` : null;
+      const key = graph ? JSON.stringify([graph.businessId, graph.mapKey, path, search, toolFilter]) : null;
       if (key && fitBusinessRef.current !== key && viewportRef.current) {
         fitBusinessRef.current = key;
         const id = requestAnimationFrame(() => fitToView());
         return () => cancelAnimationFrame(id);
       }
-    }, [graph, fitToView]);
+    }, [graph, fitToView, path, search, toolFilter]);
 
     const focusNode = useCallback(
       (nodeId, childId = null) => {
         const box = layout.positions.get(nodeId);
+        if (!box) clearScope();
         const el = viewportRef.current;
         setSelected({ nodeId, childId });
         setSelectedEdgeId(null);
@@ -481,6 +494,7 @@ export function apply(ctx) {
           businessId,
           mapKey,
           action: "sync_connections",
+          expectedRevision: graph.revision,
         });
         setNotice(res?.summary || "Synced live Black 4 connections.");
         await loadMap(businessId, mapKey, { preserveSelection: true });
@@ -493,7 +507,7 @@ export function apply(ctx) {
 
     const handleAddNote = async () => {
       const text = draftNote.trim();
-      const targetId = selected?.childId || selected?.nodeId;
+      const targetId = selected?.nodeId;
       if (!canEdit || appClient.getSnapshot() !== bridge || !text || !targetId || !businessId || savingNote) return;
       setSavingNote(true);
       try {
@@ -502,7 +516,8 @@ export function apply(ctx) {
           mapKey,
           action: "add_note",
           nodeId: targetId,
-          noteText: text,
+          expectedRevision: graph.revision,
+          noteText: selectedChild ? `[${selectedChild.id}] ${text}` : text,
         });
         setDraftNote("");
         await loadMap(businessId, mapKey, { preserveSelection: true });
@@ -590,7 +605,8 @@ export function apply(ctx) {
         (fromNode?.children || []).some((c) => (c.targetNodeIds || []).includes(toId));
       if (coveredByChild) continue;
 
-      const geo = routeEdgeGeometry(fromBox, toBox);
+      if (route && toBox.step !== fromBox.step+1) continue;
+      const geo = route ? traceEdge(fromBox, toBox) : routeEdgeGeometry(fromBox, toBox);
       const st = normalizeStatus(edge.status);
       const isFrontierEdge = edge.kind === "gap" || st === "planned" || isFrontierNode(toNode);
       const isSelectedEdge = selectedEdgeId === edge.id;
@@ -648,9 +664,9 @@ export function apply(ctx) {
       const showPill = Boolean(
         edge.label && (isActive || isSelectedEdge || isDebtStatus(edge.status) || isFrontierEdge || cam.scale >= 0.72)
       );
-      if (showPill) {
-        const pillText = edge.label.length > 26 ? `${edge.label.slice(0, 25)}…` : edge.label;
-        const pillW = Math.min(184, Math.max(54, pillText.length * 6.2 + 18));
+      if (showPill || route) {
+        const pillText = route ? (isFrontierEdge ? "?" : geo.arrow) : edge.label.length > 26 ? `${edge.label.slice(0, 25)}…` : edge.label;
+        const pillW = route ? 25 : Math.min(184, Math.max(54, pillText.length * 6.2 + 18));
         edgePillElements.push(
           h(
             "g",
@@ -684,7 +700,7 @@ export function apply(ctx) {
                 x: 0,
                 y: 3.5,
                 textAnchor: "middle",
-                fontSize: 10,
+                fontSize: route ? 14 : 10,
                 fontWeight: st === "risk" ? 600 : 500,
                 fill: st === "risk" ? "var(--text-danger, #dc2626)" : "var(--text-standard, #18181b)",
               },
@@ -698,6 +714,28 @@ export function apply(ctx) {
     // -----------------------------------------------------------------------
     // Generic Data-Driven Inspector Drawer (Debt Queue, Edge, Frontier, Node)
     // -----------------------------------------------------------------------
+    function openCore(tab, item) {
+      if (appClient.getSnapshot() !== bridge) return deny();
+      if (!appClient.openWorkspace({ businessId, tab, item })) {
+        setNotice("This Core version or account cannot open that section. Check the selected business and access in Core.");
+      }
+    }
+
+    function evidence(node) {
+      const attrs = node?.attributes || {};
+      const fields = ["Owner", "Expected", "Evidence basis", "Checked", "Missing", "Next check", "Job", "Baseline", "Outcome"];
+      const source = graph.availableConnections?.find(c => c.connectionId === node?.connectionId);
+      return h("div", { className: "mm-evidence" },
+        fields.filter(k => attrs[k]).map(k => h("div", { key: k },
+          h("strong", null, k), h("span", null, String(attrs[k])))),
+        source && h("div", null, h("strong", null, "Account"),
+          h("span", null, [source.displayName, source.health, source.accessLevel?.replaceAll("_"," ")].filter(Boolean).join(" · "))),
+        h("div", { className: "mm-jumps" },
+          h("button", { type: "button", className: "mm-btn", onClick: () => openCore("tools", node.connectionId) }, "Tools"),
+          h("button", { type: "button", className: "mm-btn", onClick: () => openCore("data") }, "Data health"),
+          attrs["Job ID"] && h("button", { type: "button", className: "mm-btn", onClick: () => openCore("jobs", attrs["Job ID"]) }, "Jobs")));
+    }
+
     function renderInspector() {
       if (!graph) return null;
 
@@ -714,8 +752,8 @@ export function apply(ctx) {
               h(
                 "div",
                 null,
-                h("div", { style: { fontSize: 11, color: "var(--text-danger, #dc2626)", fontWeight: 600 } }, "COMMERCIAL DEBT & LEAKS"),
-                h("div", { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", marginTop: 2 } }, `${debtItems.length} item${debtItems.length === 1 ? "" : "s"} to beat on`)
+                h("div", { style: { fontSize: 11, color: "var(--text-danger, #dc2626)", fontWeight: 600 } }, "DECISIONS"),
+                h("div", { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", marginTop: 2 } }, `${debtItems.length} questions to investigate`)
               ),
               h(
                 "button",
@@ -742,34 +780,13 @@ export function apply(ctx) {
               : h(
                   "div",
                   { style: { display: "flex", flexDirection: "column", gap: 8 } },
-                  debtItems.map((item) =>
-                    h(
-                      "button",
-                      {
-                        key: item.id,
-                        type: "button",
-                        className: "mm-debt-card",
-                        "data-status": item.status,
-                        onClick: () => {
-                          if (item.kind === "edge") {
-                            focusEdge(item.edgeId);
-                          } else {
-                            if (item.childId) toggleExpand(item.nodeId, true);
-                            focusNode(item.nodeId, item.childId);
-                          }
-                        },
-                      },
-                      h(
-                        "div",
-                        { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 } },
-                        h("span", { style: { fontSize: 12.5, fontWeight: 600, color: "var(--text-standard)" } }, item.title),
-                        h(StatusPill, { status: item.status, compact: true })
-                      ),
-                      item.subtitle
-                        ? h("div", { style: { fontSize: 11.5, color: "var(--text-subtle)", lineHeight: 1.4 } }, item.subtitle)
-                        : null
-                    )
-                  )
+                  debtItems.map(item => h("section", { key: item.id, className: "mm-decision" },
+                    h("strong", null, item.title),
+                    h("small", null, `${item.count} flag${item.count === 1 ? "" : "s"} · ${item.members.size} linked card${item.members.size === 1 ? "" : "s"}`),
+                    [...item.members.values()].map(node => h("button", {
+                      key: node.id, type: "button", className: "mm-debt-card",
+                      "data-status": item.status, onClick: () => focusNode(node.id)
+                    }, node.title, h("small", null, node.subtitle)))))
                 )
           )
         );
@@ -823,11 +840,14 @@ export function apply(ctx) {
               : h(
                   "p",
                   { style: { margin: 0, fontSize: 13, lineHeight: 1.5, color: "var(--text-standard)" } },
-                  edge.summary || `Verified handoff from ${fromNode?.title || "source"} to ${toNode?.title || "destination"}.`
+                  edge.summary || `Recorded link from ${fromNode?.title || "source"} to ${toNode?.title || "destination"}.`
                 ),
             h(
               "div",
               null,
+              toNode && h("div", null,
+                h("div", { className: "mm-insp-section-title" }, "Receiving step"),
+                evidence(toNode)),
               h("div", { className: "mm-insp-section-title" }, "Endpoints"),
               h(
                 "div",
@@ -855,7 +875,10 @@ export function apply(ctx) {
       if (!selectedNode) return null;
       const target = selectedChild || selectedNode;
       const targetId = target.id;
-      const notes = notesForTarget(graph.notes, targetId);
+      const notes = selectedChild
+        ? [...notesForTarget(graph.notes, targetId), ...notesForTarget(graph.notes, selectedNode.id)
+            .filter(n => n.text?.startsWith(`[${targetId}] `))]
+        : notesForTarget(graph.notes, targetId);
       const upstream = (graph.edges || [])
         .filter((e) => edgeTo(e) === selectedNode.id)
         .map((e) => ({ edge: e, node: (graph.nodes || []).find((n) => n.id === edgeFrom(e)) }))
@@ -1048,6 +1071,7 @@ export function apply(ctx) {
                     { style: { margin: 0, fontSize: 13, lineHeight: 1.5, color: "var(--text-standard)" } },
                     target.summary || selectedNode.subtitle || "No description recorded yet."
                   ),
+              !selectedChild && evidence(selectedNode),
               h(
                 "div",
                 null,
@@ -1338,8 +1362,8 @@ export function apply(ctx) {
               frontierSummary.total > 0
                 ? h(
                     "span",
-                    { className: "mm-illum-pill", title: "Illuminated systems vs unseen frontiers" },
-                    `${frontierSummary.lit}/${frontierSummary.total} lit up`
+                    { className: "mm-illum-pill", title: "Saved map revision" },
+                    `Rev ${graph.revision ?? 0}`
                   )
                 : null
             ),
@@ -1348,7 +1372,7 @@ export function apply(ctx) {
               { className: "mm-sub" },
               loading && !graph
                 ? "Loading live map from Platform Control…"
-                : `${counts.nodes} systems · ${counts.children} nested items · ${frontierSummary.debt} commercial debt · ${frontierSummary.frontiers} unseen frontier${frontierSummary.frontiers === 1 ? "" : "s"}${graph?.persisted === false ? " · starter map" : ""}`
+                : `${counts.nodes} cards · ${counts.children} details · ${graph?.edges?.length || 0} links${graph?.persisted === false ? " · starter map" : ""}`
             )
           )
         ),
@@ -1359,7 +1383,7 @@ export function apply(ctx) {
           { className: "mm-seg", role: "tablist", "aria-label": "Map spotlight" },
           MAP_MODES.map((m) => {
             const badgeCount =
-              m.id === "attention" ? frontierSummary.debt : m.id === "planned" ? frontierSummary.frontiers : 0;
+              m.id === "attention" ? debtItems.length : m.id === "planned" ? frontierSummary.frontiers : 0;
             return h(
               "button",
               {
@@ -1370,6 +1394,7 @@ export function apply(ctx) {
                 className: "mm-seg-btn",
                 "data-active": mode === m.id,
                 onClick: () => {
+                  clearScope();
                   setMode(m.id);
                   setUserFocused(false);
                   setSelectedEdgeId(null);
@@ -1413,7 +1438,7 @@ export function apply(ctx) {
               type: "text",
               placeholder: "Find system, flow, ID…",
               value: search,
-              onChange: (e) => setSearch(e.target.value),
+              onChange: (e) => { setPath(null); setSearch(e.target.value); },
               onKeyDown: (e) => {
                 if (e.key === "Enter" && visibleNodes[0]) focusNode(visibleNodes[0].id);
                 if (e.key === "Escape") setSearch("");
@@ -1511,7 +1536,7 @@ export function apply(ctx) {
               type: "button",
               className: "mm-tool-chip",
               "data-active": toolFilter === "all",
-              onClick: () => setToolFilter("all"),
+              onClick: clearScope,
               style: { paddingLeft: 10 },
             },
             "All tools"
@@ -1525,7 +1550,7 @@ export function apply(ctx) {
                 type: "button",
                 className: "mm-tool-chip",
                 "data-active": toolFilter === toolId,
-                onClick: () => setToolFilter((curr) => (curr === toolId ? "all" : toolId)),
+                onClick: () => { setPath(null); setToolFilter((curr) => (curr === toolId ? "all" : toolId)); },
               },
               h(ToolBadge, { toolId, small: true }),
               h("span", null, t.name),
@@ -1542,6 +1567,35 @@ export function apply(ctx) {
           : null
       ),
 
+      routes.length > 0 && h("nav", { className: "mm-route", "aria-label": "Business paths" },
+        h("select", {
+          "aria-label": "Trace a path", value: route?.label || "",
+          onChange: e => {
+            const next = routes.find(r => r.label === e.target.value);
+            clearScope();
+            setPath(next?.label || null);
+            setDebtQueueOpen(false);
+            setSelectedEdgeId(null);
+            setMode("all");
+            setUserFocused(false);
+            setExpanded({});
+            setSelected(next ? { nodeId: next.steps[0].id } : null);
+            setInspectorTab("overview");
+          }
+        }, h("option", { value: "" }, "All paths"),
+          routes.map(r => h("option", { key: r.label, value: r.label }, r.label))),
+        !route && h("span", null, "Choose a path to trace the steps. Each ? marks a gap."),
+        route?.steps.map((node,i,steps) => {
+          const link = i && graph.edges?.find(e => edgeFrom(e) === steps[i-1].id && edgeTo(e) === node.id);
+          return h(React.Fragment, { key: node.id },
+            i > 0 && (link ? h("button", { type: "button", className: "mm-handoff",
+              title: link.summary || link.label, "aria-label": "Inspect handoff to " + node.title,
+              onClick: () => focusEdge(link.id) }, link.kind === "gap" || link.status === "planned" ? "?" : "→")
+              : h("span", { title: "No direct link recorded" }, "⋯")),
+            h("button", { type: "button", className: "mm-step", "aria-pressed": selected?.nodeId === node.id,
+              onClick: () => focusNode(node.id) }, node.attributes["Short label"] || node.title));
+        })),
+
       // Workspace Split: Infinite Canvas + Inspector Drawer
       h(
         "div",
@@ -1551,6 +1605,7 @@ export function apply(ctx) {
           {
             ref: viewportRef,
             className: "mm-canvas-viewport",
+            "data-tracing": Boolean(route),
             "data-panning": panning,
             onPointerDown: onPointerDownCanvas,
             onPointerMove: onPointerMoveCanvas,
@@ -1669,6 +1724,7 @@ export function apply(ctx) {
                     h(
                       "div",
                       { className: "mm-node-tool" },
+                      route && h("strong", { className: "mm-step-number" }, String(box.step).padStart(2,"0")),
                       h(ToolBadge, { toolId: node.tool }),
                       h("span", { className: "mm-node-tool-label" }, isFrontier ? "WE CAN’T SEE THIS YET" : node.toolLabel || t.name)
                     ),
@@ -1696,8 +1752,10 @@ export function apply(ctx) {
                     { className: "mm-node-meta" },
                     node.externalId
                       ? h("span", { className: "mm-mono-chip", title: node.externalId }, node.externalId)
+                      : node.attributes?.Owner
+                      ? h("span", { className: "mm-mono-chip" }, node.attributes.Owner)
                       : node.connectionId
-                      ? h("span", { className: "mm-mono-chip", title: node.connectionId }, node.connectionId)
+                      ? h("span", { className: "mm-mono-chip", title: node.connectionId }, node.connectionHealth || "Unknown")
                       : h("span"),
                     noteCount > 0 ? h("span", { className: "mm-note-badge" }, `${noteCount} note${noteCount > 1 ? "s" : ""}`) : null
                   )
@@ -1771,7 +1829,7 @@ export function apply(ctx) {
           ),
 
           // Bottom-left Interactive Minimap + Legend
-          h(
+          !route && h(
             "div",
             { className: "mm-hud-bottom" },
             h(

@@ -59,8 +59,10 @@ try {
         if(test.mode==="slow")await new Promise(resolve=>test.release=resolve);
         if(test.mode==="deny")throw Error("Access denied");
         return reply({businessId:test.mode==="wrong"?"wrong":id,mapKey:"primary",title:id+" private map",
-          nodes:[{id:"sales",name:id+" sales",title:id+" sales",laneId:"sales",status:"live",children:[]}],
-          lanes:[{id:"sales",title:"Operations"}],edges:[],notes:[]});
+          revision:4,
+          nodes:[{id:"sales",name:id+" sales",title:id+" sales",laneId:"sales",status:"live",children:[],attributes:{"Path / Orders":1}},
+            {id:"ship",title:"Dispatch",laneId:"sales",status:"attention",attributes:{"Path / Orders":2,Owner:"Logistics",Decision:"Check dispatch"}}],
+          lanes:[{id:"sales",title:"Operations"}],edges:[{id:"handoff",fromNodeId:"sales",toNodeId:"ship",label:"Order accepted",status:"planned"}],notes:[]});
       }
     });
     const current=provider;
@@ -77,6 +79,13 @@ try {
   await expect("Black 4 Core required");
   await page.evaluate(()=>test.restart());
   await expect("Alpine private map");
+  await button("Inspect handoff to Dispatch").click();
+  await expect("Logistics");
+  await page.getByRole("tab",{name:/Decisions/}).click();
+  await expect("Check dispatch");
+  await page.locator(".mm-decision button").click();
+  await button("Data health").click();
+  await expect("This Core version or account cannot open that section. Check the selected business and access in Core.");
   await button("Notes (0)").click();
   await page.locator("textarea").fill("unsubmitted");
   await page.evaluate(()=>test.change("Birch","deny"));
@@ -91,6 +100,7 @@ try {
   await button("Save note").click();
   await page.waitForFunction(()=>test.writes.length===1);
   assert.equal(await page.evaluate(()=>test.writes[0].businessId),"Birch");
+  assert.equal(await page.evaluate(()=>test.writes[0].expectedRevision),4);
   await page.evaluate(()=>test.recheck("view"));
   await button("Sync connections").waitFor({state:"detached"});
   await expect("Birch private map");
