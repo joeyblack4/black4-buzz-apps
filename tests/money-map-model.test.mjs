@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import {
   normalizeStatus,
   matchesMode,
+  isFrontierNode,
+  isDebtStatus,
+  spotlightNodeIds,
+  collectCommercialDebt,
+  summarizeFrontiers,
   filterNodes,
   filterEdges,
   buildToolCounts,
@@ -11,7 +16,7 @@ import {
   formatAgentRef,
   notesForTarget,
 } from "../src/money-map/model.js";
-import { computeLayout } from "../src/money-map/layout.js";
+import { computeLayout, routeEdgeGeometry } from "../src/money-map/layout.js";
 import { resolveToolSpec } from "../packages/black4-app-kit/tools.js";
 
 describe("Money Map universal model & layout", () => {
@@ -134,5 +139,48 @@ describe("Money Map universal model & layout", () => {
     assert.match(ref, /businessId: biz_meadowlark/);
     assert.match(ref, /externalId: ACU-42/);
     assert.equal(notesForTarget(sampleGraph.notes, "erp-acumatica").length, 1);
+  });
+
+  it("identifies unseen frontiers, commercial debt queue, single-view spotlights, and smart edge routing", () => {
+    assert.equal(isFrontierNode(sampleGraph.nodes[3]), true);
+    assert.equal(isFrontierNode(sampleGraph.nodes[0]), false);
+    assert.equal(isFrontierNode({ id: "x", status: "live", connectionHealth: "disconnected" }), true);
+    assert.equal(isDebtStatus("risk"), true);
+    assert.equal(isDebtStatus("decision"), true);
+    assert.equal(isDebtStatus("live"), false);
+
+    // Single-view spotlights highlight matching nodes without dropping the rest of the map
+    assert.equal(spotlightNodeIds(sampleGraph.nodes, "all"), null);
+    const debtSpot = spotlightNodeIds(sampleGraph.nodes, "attention");
+    assert.deepEqual([...debtSpot], ["erp-acumatica"]);
+    const frontierSpot = spotlightNodeIds(sampleGraph.nodes, "planned");
+    assert.deepEqual([...frontierSpot], ["erp-sage-future"]);
+
+    // Ranked commercial debt queue includes risk/attention edges, nodes, and nested children
+    const debt = collectCommercialDebt(sampleGraph);
+    assert.equal(debt.length, 2);
+    assert.equal(debt[0].status, "risk");
+    assert.ok(debt.some((d) => d.kind === "node" && d.nodeId === "erp-acumatica"));
+    assert.ok(debt.some((d) => d.kind === "edge" && d.edgeId === "e2"));
+
+    // Illumination frontier summary
+    const frontiers = summarizeFrontiers(sampleGraph);
+    assert.deepEqual(frontiers, { total: 4, lit: 3, frontiers: 1, debt: 2 });
+
+    // Edge geometry routing handles adjacent columns, skip-row verticals, and backward loops
+    const layout = computeLayout(sampleGraph.lanes, sampleGraph.nodes, {});
+    const fromBox = layout.positions.get("ads-google");
+    const toBox = layout.positions.get("store-shopify");
+    const forward = routeEdgeGeometry(fromBox, toBox);
+    assert.ok(forward.d.startsWith("M "));
+    assert.ok(Number.isFinite(forward.labelX) && Number.isFinite(forward.labelY));
+
+    const sameColTop = layout.positions.get("erp-acumatica");
+    const sameColBot = layout.positions.get("erp-sage-future");
+    const vertical = routeEdgeGeometry(sameColTop, sameColBot);
+    assert.ok(vertical.d.startsWith("M "));
+
+    const backward = routeEdgeGeometry(toBox, fromBox);
+    assert.ok(backward.labelY > Math.max(fromBox.y, toBox.y));
   });
 });

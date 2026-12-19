@@ -679,12 +679,30 @@ const STATUS_META = Object.freeze({
 });
 
 const MAP_MODES = Object.freeze([
-  { id: "all", label: "All" },
-  { id: "live", label: "Live" },
+  { id: "all", label: "Full Business" },
+  { id: "attention", label: "Commercial Debt" },
+  { id: "planned", label: "We Can’t See Yet" },
+  { id: "live", label: "Verified" },
   { id: "staged", label: "Staged" },
-  { id: "attention", label: "Attention & Risks" },
-  { id: "planned", label: "Planned" },
 ]);
+
+/** True when a node represents an unconnected tool or unseen data frontier ("We can't see this yet"). */
+function isFrontierNode(node) {
+  if (!node) return false;
+  const st = normalizeStatus(node.status);
+  return (
+    node.kind === "gap" ||
+    st === "planned" ||
+    node.connectionHealth === "disconnected" ||
+    node.connectionHealth === "disabled"
+  );
+}
+
+/** True when a node, child, or edge represents active commercial debt (risk, attention, or retiring). */
+function isDebtStatus(rawStatus) {
+  const st = normalizeStatus(rawStatus);
+  return st === "risk" || st === "attention" || st === "retiring";
+}
 
 /** Normalize any status string (including legacy aliases) into canonical status keys. */
 function normalizeStatus(raw) {
@@ -835,6 +853,108 @@ function summarizeGraph(graph) {
   return { nodes: nodes.length, children, connected, attention };
 }
 
+/** Check whether a node matches a Spotlight mode (used to highlight in place without hiding the rest of the business). */
+function nodeMatchesSpotlight(node, mode) {
+  if (!node || !mode || mode === "all") return true;
+  if (mode === "planned") return isFrontierNode(node);
+  if (mode === "attention") {
+    return (
+      isDebtStatus(node.status) ||
+      (node.children || []).some((c) => isDebtStatus(c.status))
+    );
+  }
+  return (
+    matchesMode(node.status, mode) ||
+    (node.children || []).some((c) => matchesMode(c.status, mode))
+  );
+}
+
+/** Return Set of spotlighted node IDs when a Spotlight mode is active, or null for Full Business. */
+function spotlightNodeIds(nodes, mode) {
+  if (!mode || mode === "all") return null;
+  const set = new Set();
+  for (const n of Array.isArray(nodes) ? nodes : []) {
+    if (nodeMatchesSpotlight(n, mode)) set.add(n.id);
+  }
+  return set;
+}
+
+/** Rank every commercial-debt item (risk, retiring, attention) across nodes, child items, and broken edges. */
+function collectCommercialDebt(graph) {
+  const items = [];
+  const rank = { risk: 0, retiring: 1, attention: 2 };
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+
+  for (const n of nodes) {
+    if (isDebtStatus(n.status)) {
+      items.push({
+        id: `node:${n.id}`,
+        kind: "node",
+        nodeId: n.id,
+        childId: null,
+        edgeId: null,
+        status: normalizeStatus(n.status),
+        title: n.title,
+        subtitle: n.subtitle || n.summary || "",
+        tool: n.tool,
+        toolLabel: n.toolLabel,
+      });
+    }
+    for (const c of n.children || []) {
+      if (isDebtStatus(c.status)) {
+        items.push({
+          id: `child:${n.id}:${c.id}`,
+          kind: "child",
+          nodeId: n.id,
+          childId: c.id,
+          edgeId: null,
+          status: normalizeStatus(c.status),
+          title: c.title,
+          subtitle: c.meta || c.summary || `Inside ${n.title}`,
+          parentTitle: n.title,
+          tool: c.tool || n.tool,
+        });
+      }
+    }
+  }
+
+  for (const e of Array.isArray(graph?.edges) ? graph.edges : []) {
+    if (isDebtStatus(e.status)) {
+      const from = nodeById.get(edgeFrom(e));
+      const to = nodeById.get(edgeTo(e));
+      if (!from || !to) continue;
+      items.push({
+        id: `edge:${e.id}`,
+        kind: "edge",
+        nodeId: from.id,
+        childId: null,
+        edgeId: e.id,
+        status: normalizeStatus(e.status),
+        title: e.label || `${from.title} → ${to.title}`,
+        subtitle: `${from.title} → ${to.title}`,
+        tool: from.tool,
+      });
+    }
+  }
+
+  return items.sort(
+    (a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || a.title.localeCompare(b.title)
+  );
+}
+
+/** Illumination & frontier counts for the top-bar progress summary. */
+function summarizeFrontiers(graph) {
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  let frontiers = 0;
+  for (const n of nodes) {
+    if (isFrontierNode(n)) frontiers += 1;
+  }
+  const lit = Math.max(0, nodes.length - frontiers);
+  const debt = collectCommercialDebt(graph).length;
+  return { total: nodes.length, lit, frontiers, debt };
+}
+
 /** Build structured plain-text reference for pasting to any local or cloud Black 4 agent. */
 function formatAgentRef(graph, node, child, toolName) {
   const target = child || node;
@@ -853,12 +973,13 @@ function formatAgentRef(graph, node, child, toolName) {
 // Pure dynamic swimlane layout engine for Money Map.
 // Driven entirely by the map's data-defined `lanes[]` — works for any business model.
 
-const CARD_W = 278;
-const COL_GAP = 96;
+const CARD_W = 282;
+const COL_GAP = 126;
 const COL_PAD_X = 16;
 const COL_TOP = 64;
-const ROW_GAP = 18;
+const ROW_GAP = 24;
 const BASE_CARD_H = 122;
+const METRICS_ROW_H = 26;
 const EXPAND_BAR_H = 31;
 const CHILD_ROW_H = 44;
 const CHILD_GAP = 5;
@@ -867,6 +988,91 @@ const CHILDREN_PAD_Y = 18;
 function bezierPath(x1, y1, x2, y2) {
   const dx = Math.max(46, Math.abs(x2 - x1) * 0.48);
   return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+}
+
+/**
+ * Route an edge cleanly between two positioned boxes without crossing intermediate cards
+ * or colliding edge pills on opposite diagonals.
+ */
+function routeEdgeGeometry(fromBox, toBox) {
+  const colDelta = (toBox.col ?? 0) - (fromBox.col ?? 0);
+  const rowDelta = (toBox.row ?? 0) - (fromBox.row ?? 0);
+
+  if (colDelta === 0) {
+    const down = toBox.y > fromBox.y;
+    if (Math.abs(rowDelta) > 1) {
+      // Skip-row vertical edge: arc cleanly around the right gutter of the column
+      const sx = fromBox.x + fromBox.w;
+      const sy = fromBox.y + Math.min(fromBox.h, 128) * 0.72;
+      const ex = toBox.x + toBox.w;
+      const ey = toBox.y + Math.min(toBox.h, 128) * 0.5;
+      const bow = 64;
+      return {
+        d: `M ${sx} ${sy} C ${sx + bow} ${sy + 18}, ${ex + bow} ${ey - 18}, ${ex} ${ey}`,
+        endX: ex,
+        endY: ey,
+        labelX: sx + bow * 0.84,
+        labelY: toBox.y - 12,
+      };
+    }
+    const sx = fromBox.x + fromBox.w * 0.5;
+    const sy = down ? fromBox.y + fromBox.h : fromBox.y;
+    const ex = toBox.x + toBox.w * 0.5;
+    const ey = down ? toBox.y : toBox.y + toBox.h;
+    return {
+      d: `M ${sx} ${sy} L ${ex} ${ey}`,
+      endX: ex,
+      endY: ey,
+      labelX: sx,
+      labelY: (sy + ey) / 2,
+    };
+  }
+
+  if (colDelta < 0) {
+    // Backward loop curving cleanly underneath
+    const sx = fromBox.x + fromBox.w * 0.45;
+    const sy = fromBox.y + fromBox.h;
+    const ex = toBox.x + toBox.w * 0.55;
+    const ey = toBox.y + toBox.h;
+    const drop = 44 + Math.abs(colDelta) * 14;
+    return {
+      d: `M ${sx} ${sy} C ${sx} ${sy + drop}, ${ex} ${ey + drop}, ${ex} ${ey}`,
+      endX: ex,
+      endY: ey,
+      labelX: (sx + ex) / 2,
+      labelY: Math.max(sy, ey) + drop * 0.72,
+    };
+  }
+
+  if (colDelta > 1 && rowDelta === 0) {
+    // Multi-column horizontal skip: arc cleanly above the cards
+    const sx = fromBox.x + fromBox.w;
+    const sy = fromBox.y + 22;
+    const ex = toBox.x;
+    const ey = toBox.y + 22;
+    const lift = -46;
+    return {
+      d: `M ${sx} ${sy} C ${sx + 90} ${sy + lift}, ${ex - 90} ${ey + lift}, ${ex} ${ey}`,
+      endX: ex,
+      endY: ey,
+      labelX: (sx + ex) / 2,
+      labelY: sy + lift * 0.72,
+    };
+  }
+
+  const sx = fromBox.x + fromBox.w;
+  const sy = fromBox.y + Math.min(fromBox.h, 128) * 0.5;
+  const ex = toBox.x;
+  const ey = toBox.y + Math.min(toBox.h, 128) * 0.5;
+  const t = Math.abs(rowDelta) >= 2 ? 0.28 : rowDelta !== 0 ? 0.74 : 0.5;
+  const tx = rowDelta === 0 ? 0.5 : 0.58;
+  return {
+    d: bezierPath(sx, sy, ex, ey),
+    endX: ex,
+    endY: ey,
+    labelX: sx + (ex - sx) * tx,
+    labelY: sy + (ey - sy) * t,
+  };
 }
 
 /**
@@ -900,11 +1106,12 @@ function computeLayout(lanes, nodes, expandedMap = {}) {
     const colX = 28 + laneIndex * (CARD_W + COL_GAP + COL_PAD_X * 2);
     let curY = COL_TOP + 16;
 
-    for (const node of laneNodes) {
+    laneNodes.forEach((node, rowIndex) => {
       const hasChildren = Array.isArray(node.children) && node.children.length > 0;
       const isExpanded = hasChildren && Boolean(expandedMap[node.id]);
       const subtitleLines = node.subtitle && node.subtitle.length > 42 ? 2 : 1;
-      const headerH = BASE_CARD_H + (subtitleLines > 1 ? 14 : 0);
+      const hasMetrics = Array.isArray(node.metrics) && node.metrics.length > 0;
+      const headerH = BASE_CARD_H + (subtitleLines > 1 ? 14 : 0) + (hasMetrics ? METRICS_ROW_H : 0);
       let h = headerH + (hasChildren ? EXPAND_BAR_H : 0);
 
       if (isExpanded) {
@@ -922,6 +1129,8 @@ function computeLayout(lanes, nodes, expandedMap = {}) {
       }
 
       positions.set(node.id, {
+        col: laneIndex,
+        row: rowIndex,
         x: colX + COL_PAD_X,
         y: curY,
         w: CARD_W,
@@ -930,7 +1139,7 @@ function computeLayout(lanes, nodes, expandedMap = {}) {
       });
 
       curY += h + ROW_GAP;
-    }
+    });
 
     const colHeight = Math.max(500, curY + 12);
     maxH = Math.max(maxH, colHeight + 48);
@@ -945,7 +1154,7 @@ function computeLayout(lanes, nodes, expandedMap = {}) {
   });
 
   const laneCount = Math.max(1, effectiveLanes.length);
-  const totalW = 28 + laneCount * (CARD_W + COL_GAP + COL_PAD_X * 2) - COL_GAP + 40;
+  const totalW = 28 + laneCount * (CARD_W + COL_GAP + COL_PAD_X * 2) - COL_GAP + 110;
   return { positions, childPorts, stageBoxes, worldW: totalW, worldH: maxH };
 }
 
@@ -1300,12 +1509,123 @@ const MONEY_MAP_CSS = `
 .mm-node[data-dimmed="true"] {
   opacity: 0.28;
 }
-.mm-node[data-planned="true"] {
+.mm-node[data-planned="true"],
+.mm-node[data-frontier="true"] {
   border-style: dashed;
-  background: color-mix(in srgb, var(--surface-panel, #ffffff) 78%, transparent);
+  border-color: var(--border-prominent, rgba(148,163,184,0.52));
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      transparent,
+      transparent 6px,
+      rgba(148, 163, 184, 0.1) 6px,
+      rgba(148, 163, 184, 0.1) 12px
+    ),
+    color-mix(in srgb, var(--surface-panel, #ffffff) 88%, var(--surface-inset, #f1f5f9));
 }
 .mm-node[data-risk="true"] {
-  border-color: rgba(239, 68, 68, 0.42);
+  border-color: rgba(239, 68, 68, 0.48);
+  background: color-mix(in srgb, #ef4444 4.5%, var(--surface-panel, #ffffff));
+}
+.mm-node[data-attention="true"] {
+  border-color: rgba(245, 158, 11, 0.46);
+}
+.mm-node-metrics {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 5px;
+  margin-top: 8px;
+  overflow: hidden;
+}
+.mm-metric-chip {
+  font-family: var(--font-system-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-standard);
+  background: var(--surface-inset, rgba(128,128,128,0.09));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.16));
+  padding: 2px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 132px;
+}
+.mm-mode-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 5px;
+  padding: 0 5px;
+  height: 16px;
+  min-width: 16px;
+  border-radius: 999px;
+  font-family: var(--font-system-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--surface-inset, rgba(128,128,128,0.14));
+  color: var(--text-subtle);
+}
+.mm-mode-count[data-tone="risk"] {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--text-danger, #dc2626);
+}
+.mm-illum-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: rgba(34, 197, 94, 0.11);
+  color: var(--text-success, #16a34a);
+  border: 1px solid rgba(34, 197, 94, 0.25);
+  white-space: nowrap;
+}
+.mm-edge-pill {
+  cursor: pointer;
+  pointer-events: auto;
+}
+.mm-frontier-callout {
+  padding: 11px 12px;
+  border-radius: 11px;
+  border: 1px dashed var(--border-prominent, rgba(148,163,184,0.5));
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      transparent,
+      transparent 6px,
+      rgba(148, 163, 184, 0.08) 6px,
+      rgba(148, 163, 184, 0.08) 12px
+    ),
+    var(--surface-inset, rgba(128,128,128,0.06));
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-standard);
+}
+.mm-debt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--surface-inset, rgba(128,128,128,0.06));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.16));
+  border-left: 3px solid #ef4444;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.mm-debt-card[data-status="attention"] {
+  border-left-color: #f59e0b;
+}
+.mm-debt-card[data-status="retiring"] {
+  border-left-color: #f97316;
+}
+.mm-debt-card:hover {
+  border-color: var(--accent-9, #5f55fa);
+  background: var(--surface-panel, #ffffff);
 }
 .mm-node-body {
   padding: 12px 13px 11px;
@@ -1847,6 +2167,9 @@ export function apply(ctx) {
     const [toolFilter, setToolFilter] = useState("all");
     const [search, setSearch] = useState("");
     const [selected, setSelected] = useState(null);
+    const [selectedEdgeId, setSelectedEdgeId] = useState(null);
+    const [debtQueueOpen, setDebtQueueOpen] = useState(false);
+    const [userFocused, setUserFocused] = useState(false);
     const [hoveredNodeId, setHoveredNodeId] = useState(null);
     const [inspectorTab, setInspectorTab] = useState("overview");
     const [draftNote, setDraftNote] = useState("");
@@ -1885,6 +2208,9 @@ export function apply(ctx) {
             }
             setExpanded(initExp);
             setSelected(data.nodes?.[0] ? { nodeId: data.nodes[0].id, childId: null } : null);
+            setSelectedEdgeId(null);
+            setDebtQueueOpen(false);
+            setUserFocused(false);
             setToolFilter("all");
             setMode("all");
             setSearch("");
@@ -1905,18 +2231,27 @@ export function apply(ctx) {
       return () => { ++loadSeqRef.current; };
     }, [businessId, mapKey, loadMap]);
 
-    // Derived graph views
+    // Single-view canvas: keep the full business visible and spotlight by mode instead of hiding nodes.
+    // Tool filter and search still narrow the canvas when explicitly used.
     const visibleNodes = useMemo(
-      () => filterNodes(graph?.nodes, { mode, toolFilter, search }),
-      [graph?.nodes, mode, toolFilter, search]
+      () => filterNodes(graph?.nodes, { mode: "all", toolFilter, search }),
+      [graph?.nodes, toolFilter, search]
     );
 
     const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
 
     const visibleEdges = useMemo(
-      () => filterEdges(graph?.edges, visibleNodeIds, mode),
-      [graph?.edges, visibleNodeIds, mode]
+      () => filterEdges(graph?.edges, visibleNodeIds, "all"),
+      [graph?.edges, visibleNodeIds]
     );
+
+    const spotlightIds = useMemo(
+      () => spotlightNodeIds(visibleNodes, mode),
+      [visibleNodes, mode]
+    );
+
+    const debtItems = useMemo(() => collectCommercialDebt(graph), [graph]);
+    const frontierSummary = useMemo(() => summarizeFrontiers(graph), [graph]);
 
     const layout = useMemo(
       () => computeLayout(graph?.lanes, visibleNodes, expanded),
@@ -1951,6 +2286,9 @@ export function apply(ctx) {
         const box = layout.positions.get(nodeId);
         const el = viewportRef.current;
         setSelected({ nodeId, childId });
+        setSelectedEdgeId(null);
+        setDebtQueueOpen(false);
+        setUserFocused(true);
         setInspectorTab("overview");
         if (box && el) {
           const rect = el.getBoundingClientRect();
@@ -1967,18 +2305,43 @@ export function apply(ctx) {
       [layout.positions, cam.scale]
     );
 
-    const activeFocusId = hoveredNodeId || selected?.nodeId || null;
+    const focusEdge = useCallback(
+      (edgeId) => {
+        const edge = (graph?.edges || []).find((e) => e.id === edgeId);
+        setSelectedEdgeId(edgeId);
+        setSelected(null);
+        setDebtQueueOpen(false);
+        if (!edge) return;
+        const fromBox = layout.positions.get(edgeFrom(edge));
+        const toBox = layout.positions.get(edgeTo(edge));
+        const el = viewportRef.current;
+        if (fromBox && toBox && el) {
+          const rect = el.getBoundingClientRect();
+          const targetScale = Math.max(cam.scale, 0.82);
+          const cx = (fromBox.x + fromBox.w / 2 + toBox.x + toBox.w / 2) / 2;
+          const cy = (fromBox.y + toBox.y) / 2 + 64;
+          setCam({
+            scale: targetScale,
+            x: rect.width / 2 - cx * targetScale,
+            y: rect.height / 2 - cy * targetScale,
+          });
+        }
+      },
+      [graph?.edges, layout.positions, cam.scale]
+    );
+
+    const activeFocusId = hoveredNodeId || (userFocused ? selected?.nodeId : null) || null;
     const connectedIds = useMemo(
-      () => collectLineage(activeFocusId, visibleNodes, visibleEdges, selected, expanded),
-      [activeFocusId, visibleNodes, visibleEdges, selected, expanded]
+      () => collectLineage(activeFocusId, visibleNodes, visibleEdges, userFocused ? selected : null, expanded),
+      [activeFocusId, visibleNodes, visibleEdges, userFocused, selected, expanded]
     );
 
     // Pan & zoom handlers
     const onPointerDownCanvas = (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest(".mm-node, .mm-hud-bottom")) return;
+      if (e.target.closest(".mm-node, .mm-edge-pill, .mm-hud-bottom")) return;
       setPanning(true);
-      panOriginRef.current = { sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y };
+      panOriginRef.current = { sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y, moved: false };
       e.currentTarget.setPointerCapture?.(e.pointerId);
     };
 
@@ -1986,12 +2349,18 @@ export function apply(ctx) {
       if (!panning || !panOriginRef.current) return;
       const dx = e.clientX - panOriginRef.current.sx;
       const dy = e.clientY - panOriginRef.current.sy;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) panOriginRef.current.moved = true;
       setCam((prev) => ({ ...prev, x: panOriginRef.current.cx + dx, y: panOriginRef.current.cy + dy }));
     };
 
     const onPointerUpCanvas = () => {
+      const wasClick = panning && panOriginRef.current && !panOriginRef.current.moved;
       setPanning(false);
       panOriginRef.current = null;
+      if (wasClick) {
+        setUserFocused(false);
+        setSelectedEdgeId(null);
+      }
     };
 
     const onWheelCanvas = (e) => {
@@ -2153,91 +2522,284 @@ export function apply(ctx) {
       }
     }
 
-    const edgeElements = visibleEdges.map((edge) => {
+    const edgePathElements = [];
+    const edgePillElements = [];
+    for (const edge of visibleEdges) {
       const fromId = edgeFrom(edge);
       const toId = edgeTo(edge);
       const fromBox = layout.positions.get(fromId);
       const toBox = layout.positions.get(toId);
-      if (!fromBox || !toBox) return null;
+      if (!fromBox || !toBox) continue;
       const fromNode = visibleNodes.find((n) => n.id === fromId);
+      const toNode = visibleNodes.find((n) => n.id === toId);
       const coveredByChild =
         expanded[fromId] &&
         (fromNode?.children || []).some((c) => (c.targetNodeIds || []).includes(toId));
-      if (coveredByChild) return null;
+      if (coveredByChild) continue;
 
-      const sameCol = Math.abs(fromBox.x - toBox.x) < 20;
-      const x1 = sameCol ? fromBox.x : fromBox.x + fromBox.w;
-      const y1 = fromBox.y + Math.min(fromBox.h, 128) * 0.5;
-      const x2 = toBox.x;
-      const y2 = toBox.y + Math.min(toBox.h, 128) * 0.5;
-
-      const isActive = activeFocusId && (fromId === activeFocusId || toId === activeFocusId);
-      const dimmed = Boolean(activeFocusId && !isActive);
+      const geo = routeEdgeGeometry(fromBox, toBox);
       const st = normalizeStatus(edge.status);
-      const stroke = (STATUS_META[st] || STATUS_META.live).dot;
+      const isFrontierEdge = edge.kind === "gap" || st === "planned" || isFrontierNode(toNode);
+      const isSelectedEdge = selectedEdgeId === edge.id;
+      const isActive =
+        isSelectedEdge ||
+        Boolean(activeFocusId && (fromId === activeFocusId || toId === activeFocusId));
+      const spotlightHit =
+        !spotlightIds ||
+        (mode === "attention" ? isDebtStatus(edge.status) : false) ||
+        (mode === "planned" ? isFrontierEdge : false) ||
+        (spotlightIds.has(fromId) && spotlightIds.has(toId));
+      const dimmed =
+        Boolean(activeFocusId && !isActive && !isSelectedEdge) ||
+        Boolean(spotlightIds && !spotlightHit && !isSelectedEdge);
+      const stroke = isFrontierEdge ? STATUS_META.planned.dot : (STATUS_META[st] || STATUS_META.live).dot;
 
-      const pathD = sameCol
-        ? `M ${x1} ${y1} C ${x1 - 46} ${y1}, ${x2 - 46} ${y2}, ${x2} ${y2}`
-        : bezierPath(x1, y1, x2, y2);
-      const midX = sameCol ? x1 - 34 : (x1 + x2) / 2;
-      const midY = (y1 + y2) / 2;
-
-      return h(
-        "g",
-        { key: edge.id },
-        h("path", {
-          d: pathD,
-          fill: "none",
-          stroke,
-          strokeWidth: isActive ? 2.4 : 1.5,
-          strokeOpacity: dimmed ? 0.12 : isActive ? 0.95 : 0.48,
-          strokeDasharray: st === "staged" || st === "planned" || st === "attention" ? "6 4" : undefined,
-          className: isActive ? "mm-edge-flow" : undefined,
-        }),
-        h("circle", {
-          cx: x2 - 2,
-          cy: y2,
-          r: isActive ? 3.5 : 2.5,
-          fill: stroke,
-          fillOpacity: dimmed ? 0.14 : isActive ? 1 : 0.65,
-        }),
-        edge.label && (isActive || cam.scale >= 0.9)
-          ? h(
-              "g",
-              { transform: `translate(${midX}, ${midY})`, opacity: dimmed ? 0.1 : 1 },
-              h("rect", {
-                x: -Math.min(72, edge.label.length * 3.4 + 10),
-                y: -10,
-                width: Math.min(144, edge.label.length * 6.8 + 20),
-                height: 20,
-                rx: 10,
-                fill: "var(--surface-panel, #ffffff)",
-                stroke,
-                strokeOpacity: 0.45,
-                strokeWidth: 1,
-              }),
-              h(
-                "text",
-                {
-                  x: 0,
-                  y: 3.5,
-                  textAnchor: "middle",
-                  fontSize: 10,
-                  fontWeight: 500,
-                  fill: "var(--text-standard, #18181b)",
-                },
-                edge.label
-              )
-            )
-          : null
+      edgePathElements.push(
+        h(
+          "g",
+          {
+            key: edge.id,
+            className: "mm-edge-pill",
+            onClick: (ev) => {
+              ev.stopPropagation();
+              setSelectedEdgeId(edge.id);
+              setSelected(null);
+              setDebtQueueOpen(false);
+            },
+          },
+          h("path", {
+            d: geo.d,
+            fill: "none",
+            stroke: "transparent",
+            strokeWidth: 14,
+          }),
+          h("path", {
+            d: geo.d,
+            fill: "none",
+            stroke,
+            strokeWidth: isSelectedEdge ? 3 : isActive ? 2.4 : st === "risk" ? 2.1 : 1.6,
+            strokeOpacity: dimmed ? 0.12 : isSelectedEdge ? 1 : isActive ? 0.95 : 0.62,
+            strokeDasharray: isFrontierEdge || st === "staged" || st === "planned" || st === "attention" ? "6 4" : undefined,
+            className: isActive ? "mm-edge-flow" : undefined,
+          }),
+          h("circle", {
+            cx: geo.endX - 2,
+            cy: geo.endY,
+            r: isActive ? 3.6 : 2.6,
+            fill: stroke,
+            fillOpacity: dimmed ? 0.14 : isActive ? 1 : 0.72,
+          })
+        )
       );
-    });
+
+      const showPill = Boolean(
+        edge.label && (isActive || isSelectedEdge || isDebtStatus(edge.status) || isFrontierEdge || cam.scale >= 0.72)
+      );
+      if (showPill) {
+        const pillText = edge.label.length > 26 ? `${edge.label.slice(0, 25)}…` : edge.label;
+        const pillW = Math.min(184, Math.max(54, pillText.length * 6.2 + 18));
+        edgePillElements.push(
+          h(
+            "g",
+            {
+              key: `pill-${edge.id}`,
+              className: "mm-edge-pill",
+              transform: `translate(${geo.labelX}, ${geo.labelY})`,
+              opacity: dimmed ? 0.12 : 1,
+              onClick: (ev) => {
+                ev.stopPropagation();
+                setSelectedEdgeId(edge.id);
+                setSelected(null);
+                setDebtQueueOpen(false);
+              },
+            },
+            h("rect", {
+              x: -pillW / 2,
+              y: -10,
+              width: pillW,
+              height: 20,
+              rx: 10,
+              fill: "var(--surface-panel, #ffffff)",
+              stroke: isSelectedEdge ? "var(--accent-9, #5f55fa)" : stroke,
+              strokeOpacity: isSelectedEdge ? 1 : 0.55,
+              strokeWidth: isSelectedEdge ? 1.8 : 1,
+              strokeDasharray: isFrontierEdge ? "3 2" : undefined,
+            }),
+            h(
+              "text",
+              {
+                x: 0,
+                y: 3.5,
+                textAnchor: "middle",
+                fontSize: 10,
+                fontWeight: st === "risk" ? 600 : 500,
+                fill: st === "risk" ? "var(--text-danger, #dc2626)" : "var(--text-standard, #18181b)",
+              },
+              pillText
+            )
+          )
+        );
+      }
+    }
 
     // -----------------------------------------------------------------------
-    // Generic Data-Driven Inspector Drawer
+    // Generic Data-Driven Inspector Drawer (Debt Queue, Edge, Frontier, Node)
     // -----------------------------------------------------------------------
     function renderInspector() {
-      if (!selectedNode || !graph) return null;
+      if (!graph) return null;
+
+      if (debtQueueOpen) {
+        return h(
+          "aside",
+          { className: "mm-inspector", "aria-label": "Commercial debt queue" },
+          h(
+            "div",
+            { className: "mm-insp-head" },
+            h(
+              "div",
+              { className: "mm-insp-top" },
+              h(
+                "div",
+                null,
+                h("div", { style: { fontSize: 11, color: "var(--text-danger, #dc2626)", fontWeight: 600 } }, "COMMERCIAL DEBT & LEAKS"),
+                h("div", { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", marginTop: 2 } }, `${debtItems.length} item${debtItems.length === 1 ? "" : "s"} to beat on`)
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "mm-btn mm-btn-icon",
+                  title: "Close debt queue",
+                  "aria-label": "Close debt queue",
+                  onClick: () => setDebtQueueOpen(false),
+                },
+                h(SvgIcon, { paths: ["M18 6l-12 12", "M6 6l12 12"], size: 14 })
+              )
+            )
+          ),
+          h(
+            "div",
+            { className: "mm-insp-body" },
+            debtItems.length === 0
+              ? h(
+                  "div",
+                  { style: { fontSize: 13, color: "var(--text-subtle)", lineHeight: 1.5 } },
+                  "No commercial debt flagged on this map yet. Run a Commercial Debt audit session with an agent to log dead-end forms, unused workflows, redundant tools, or attribution leaks."
+                )
+              : h(
+                  "div",
+                  { style: { display: "flex", flexDirection: "column", gap: 8 } },
+                  debtItems.map((item) =>
+                    h(
+                      "button",
+                      {
+                        key: item.id,
+                        type: "button",
+                        className: "mm-debt-card",
+                        "data-status": item.status,
+                        onClick: () => {
+                          if (item.kind === "edge") {
+                            focusEdge(item.edgeId);
+                          } else {
+                            if (item.childId) toggleExpand(item.nodeId, true);
+                            focusNode(item.nodeId, item.childId);
+                          }
+                        },
+                      },
+                      h(
+                        "div",
+                        { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 } },
+                        h("span", { style: { fontSize: 12.5, fontWeight: 600, color: "var(--text-standard)" } }, item.title),
+                        h(StatusPill, { status: item.status, compact: true })
+                      ),
+                      item.subtitle
+                        ? h("div", { style: { fontSize: 11.5, color: "var(--text-subtle)", lineHeight: 1.4 } }, item.subtitle)
+                        : null
+                    )
+                  )
+                )
+          )
+        );
+      }
+
+      if (selectedEdgeId) {
+        const edge = (graph.edges || []).find((e) => e.id === selectedEdgeId);
+        if (!edge) return null;
+        const fromNode = (graph.nodes || []).find((n) => n.id === edgeFrom(edge));
+        const toNode = (graph.nodes || []).find((n) => n.id === edgeTo(edge));
+        const isGapEdge = edge.kind === "gap" || normalizeStatus(edge.status) === "planned" || isFrontierNode(toNode);
+        return h(
+          "aside",
+          { className: "mm-inspector", "aria-label": "Handoff inspector" },
+          h(
+            "div",
+            { className: "mm-insp-head" },
+            h(
+              "div",
+              { className: "mm-insp-top" },
+              h(
+                "div",
+                { style: { minWidth: 0 } },
+                h("div", { style: { fontSize: 11, color: "var(--text-metadata)" } }, isGapEdge ? "UNCONNECTED HANDOFF" : `FLOW · ${(edge.kind || "LINK").toUpperCase()}`),
+                h("div", { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", lineHeight: 1.25, marginTop: 2 } }, edge.label || `${fromNode?.title || "?"} → ${toNode?.title || "?"}`)
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "mm-btn mm-btn-icon",
+                  title: "Close inspector",
+                  "aria-label": "Close inspector",
+                  onClick: () => setSelectedEdgeId(null),
+                },
+                h(SvgIcon, { paths: ["M18 6l-12 12", "M6 6l12 12"], size: 14 })
+              )
+            ),
+            h(StatusPill, { status: edge.status })
+          ),
+          h(
+            "div",
+            { className: "mm-insp-body" },
+            isGapEdge
+              ? h(
+                  "div",
+                  { className: "mm-frontier-callout" },
+                  h("strong", null, "We can’t see across this handoff yet. "),
+                  edge.summary || `Records stop at ${fromNode?.title || "this border"} until ${toNode?.title || "the next system"} is connected.`
+                )
+              : h(
+                  "p",
+                  { style: { margin: 0, fontSize: 13, lineHeight: 1.5, color: "var(--text-standard)" } },
+                  edge.summary || `Verified handoff from ${fromNode?.title || "source"} to ${toNode?.title || "destination"}.`
+                ),
+            h(
+              "div",
+              null,
+              h("div", { className: "mm-insp-section-title" }, "Endpoints"),
+              h(
+                "div",
+                { style: { display: "flex", flexDirection: "column", gap: 6 } },
+                fromNode &&
+                  h(
+                    "button",
+                    { type: "button", className: "mm-link-chip", onClick: () => focusNode(fromNode.id) },
+                    h(ToolBadge, { toolId: fromNode.tool, small: true }),
+                    h("span", null, `From: ${fromNode.title}`)
+                  ),
+                toNode &&
+                  h(
+                    "button",
+                    { type: "button", className: "mm-link-chip", onClick: () => focusNode(toNode.id) },
+                    h(ToolBadge, { toolId: toNode.tool, small: true }),
+                    h("span", null, `To: ${toNode.title}`)
+                  )
+              )
+            )
+          )
+        );
+      }
+
+      if (!selectedNode) return null;
       const target = selectedChild || selectedNode;
       const targetId = target.id;
       const notes = notesForTarget(graph.notes, targetId);
@@ -2254,7 +2816,7 @@ export function apply(ctx) {
       const attrEntries = Object.entries(target.attributes || {}).filter(([, v]) => v !== undefined && v !== null && v !== "");
       const hasAttributes = attrEntries.length > 0;
       const targetTool = resolveToolSpec(target.tool || selectedNode.tool);
-      const isPlanned = normalizeStatus(target.status) === "planned" || selectedNode.connectionHealth === "disconnected";
+      const isPlanned = isFrontierNode(selectedChild ? target : selectedNode);
 
       return h(
         "aside",
@@ -2313,7 +2875,10 @@ export function apply(ctx) {
                 className: "mm-btn mm-btn-icon",
                 title: "Close inspector",
                 "aria-label": "Close inspector",
-                onClick: () => setSelected(null),
+                onClick: () => {
+                  setSelected(null);
+                  setUserFocused(false);
+                },
               },
               h(SvgIcon, { paths: ["M18 6l-12 12", "M6 6l12 12"], size: 14 })
             )
@@ -2418,11 +2983,18 @@ export function apply(ctx) {
             h(
               React.Fragment,
               null,
-              h(
-                "p",
-                { style: { margin: 0, fontSize: 13, lineHeight: 1.5, color: "var(--text-standard)" } },
-                target.summary || selectedNode.subtitle || "No description recorded yet."
-              ),
+              isPlanned
+                ? h(
+                    "div",
+                    { className: "mm-frontier-callout" },
+                    h("strong", null, "We can’t see this yet. "),
+                    target.summary || selectedNode.subtitle || "Connect this tool or data source in Black 4 to illuminate this part of the business automatically."
+                  )
+                : h(
+                    "p",
+                    { style: { margin: 0, fontSize: 13, lineHeight: 1.5, color: "var(--text-standard)" } },
+                    target.summary || selectedNode.subtitle || "No description recorded yet."
+                  ),
               h(
                 "div",
                 null,
@@ -2707,26 +3279,35 @@ export function apply(ctx) {
             { style: { minWidth: 0 } },
             h(
               "div",
-              { style: { display: "flex", alignItems: "center", gap: 8 } },
+              { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
               h("span", { className: "mm-title" }, graph?.title || "Money Map"),
-              h("span", { className: "mm-mono-chip" }, businessName || businessId)
+              h("span", { className: "mm-mono-chip" }, businessName || businessId),
+              frontierSummary.total > 0
+                ? h(
+                    "span",
+                    { className: "mm-illum-pill", title: "Illuminated systems vs unseen frontiers" },
+                    `${frontierSummary.lit}/${frontierSummary.total} lit up`
+                  )
+                : null
             ),
             h(
               "div",
               { className: "mm-sub" },
               loading && !graph
                 ? "Loading live map from Platform Control…"
-                : `${counts.nodes} systems · ${counts.children} nested items · ${counts.connected} connected${counts.attention > 0 ? ` · ${counts.attention} need attention` : ""}${graph?.persisted === false ? " · starter map" : ""}`
+                : `${counts.nodes} systems · ${counts.children} nested items · ${frontierSummary.debt} commercial debt · ${frontierSummary.frontiers} unseen frontier${frontierSummary.frontiers === 1 ? "" : "s"}${graph?.persisted === false ? " · starter map" : ""}`
             )
           )
         ),
 
-        // Universal View Mode Switcher
+        // Universal Spotlight Switcher (highlights in place without hiding the business)
         h(
           "div",
-          { className: "mm-seg", role: "tablist", "aria-label": "Map view mode" },
-          MAP_MODES.map((m) =>
-            h(
+          { className: "mm-seg", role: "tablist", "aria-label": "Map spotlight" },
+          MAP_MODES.map((m) => {
+            const badgeCount =
+              m.id === "attention" ? frontierSummary.debt : m.id === "planned" ? frontierSummary.frontiers : 0;
+            return h(
               "button",
               {
                 key: m.id,
@@ -2735,11 +3316,31 @@ export function apply(ctx) {
                 "aria-selected": mode === m.id,
                 className: "mm-seg-btn",
                 "data-active": mode === m.id,
-                onClick: () => setMode(m.id),
+                onClick: () => {
+                  setMode(m.id);
+                  setUserFocused(false);
+                  setSelectedEdgeId(null);
+                  if (m.id === "attention") {
+                    setSelected(null);
+                    setDebtQueueOpen(true);
+                  } else if (m.id === "planned") {
+                    setSelected(null);
+                    setDebtQueueOpen(false);
+                  } else {
+                    setDebtQueueOpen(false);
+                  }
+                },
               },
-              m.label
-            )
-          )
+              m.label,
+              badgeCount > 0
+                ? h(
+                    "span",
+                    { className: "mm-mode-count", "data-tone": m.id === "attention" ? "risk" : undefined },
+                    badgeCount
+                  )
+                : null
+            );
+          })
         ),
 
         // Search, Zoom & Sync Controls
@@ -2879,11 +3480,13 @@ export function apply(ctx) {
             );
           })
         ),
-        h(
-          "span",
-          { style: { fontSize: 11, color: "var(--text-metadata)", whiteSpace: "nowrap" } },
-          "Click any expandable system to inspect nested flows · Drag to pan · Scroll to zoom"
-        )
+        toolEntries.length <= 6
+          ? h(
+              "span",
+              { style: { fontSize: 11, color: "var(--text-metadata)", whiteSpace: "nowrap" } },
+              "Click any system or handoff to inspect · Drag to pan · Scroll to zoom"
+            )
+          : null
       ),
 
       // Workspace Split: Infinite Canvas + Inspector Drawer
@@ -2944,8 +3547,18 @@ export function apply(ctx) {
                 height: layout.worldH,
                 style: { position: "absolute", top: 0, left: 0, pointerEvents: "none", overflow: "visible", zIndex: 2 },
               },
-              edgeElements,
+              edgePathElements,
               childWireElements
+            ),
+
+            h(
+              "svg",
+              {
+                width: layout.worldW,
+                height: layout.worldH,
+                style: { position: "absolute", top: 0, left: 0, pointerEvents: "none", overflow: "visible", zIndex: 7 },
+              },
+              edgePillElements
             ),
 
             visibleNodes.map((node) => {
@@ -2954,10 +3567,14 @@ export function apply(ctx) {
               const isSelected = selected?.nodeId === node.id && !selected?.childId;
               const hasChildren = Array.isArray(node.children) && node.children.length > 0;
               const isExpanded = Boolean(expanded[node.id]);
-              const isDimmed = Boolean(connectedIds && !connectedIds.has(node.id));
+              const isFrontier = isFrontierNode(node);
+              const isDimmed =
+                Boolean(connectedIds && !connectedIds.has(node.id)) ||
+                Boolean(spotlightIds && !spotlightIds.has(node.id));
               const noteCount = notesForTarget(graph?.notes, node.id).length;
               const st = normalizeStatus(node.status);
               const t = resolveToolSpec(node.tool);
+              const topMetrics = Array.isArray(node.metrics) ? node.metrics.slice(0, 2) : [];
 
               return h(
                 "div",
@@ -2967,7 +3584,9 @@ export function apply(ctx) {
                   "data-selected": isSelected,
                   "data-dimmed": isDimmed,
                   "data-planned": st === "planned",
+                  "data-frontier": isFrontier,
                   "data-risk": st === "risk",
+                  "data-attention": st === "attention",
                   style: {
                     left: box.x,
                     top: box.y,
@@ -2979,8 +3598,11 @@ export function apply(ctx) {
                   onClick: (e) => {
                     e.stopPropagation();
                     setSelected({ nodeId: node.id, childId: null });
+                    setSelectedEdgeId(null);
+                    setDebtQueueOpen(false);
+                    setUserFocused(true);
                     setInspectorTab("overview");
-                    if (hasChildren && node.kind === "website" && !expanded[node.id]) {
+                    if (hasChildren && (node.kind === "website" || node.kind === "form") && !expanded[node.id]) {
                       toggleExpand(node.id, true);
                     }
                   },
@@ -2995,12 +3617,27 @@ export function apply(ctx) {
                       "div",
                       { className: "mm-node-tool" },
                       h(ToolBadge, { toolId: node.tool }),
-                      h("span", { className: "mm-node-tool-label" }, node.toolLabel || t.name)
+                      h("span", { className: "mm-node-tool-label" }, isFrontier ? "WE CAN’T SEE THIS YET" : node.toolLabel || t.name)
                     ),
-                    h(StatusPill, { status: node.status, compact: true })
+                    isFrontier
+                      ? h("span", { className: "mm-mono-chip", style: { fontSize: 9.5 } }, "NOT LINKED")
+                      : h(StatusPill, { status: node.status, compact: true })
                   ),
                   h("div", { className: "mm-node-title" }, node.title),
                   h("div", { className: "mm-node-sub" }, node.subtitle),
+                  topMetrics.length > 0
+                    ? h(
+                        "div",
+                        { className: "mm-node-metrics" },
+                        topMetrics.map((m) =>
+                          h(
+                            "span",
+                            { key: m.label, className: "mm-metric-chip", title: `${m.label}: ${m.value}` },
+                            m.value
+                          )
+                        )
+                      )
+                    : null,
                   h(
                     "div",
                     { className: "mm-node-meta" },
@@ -3021,6 +3658,9 @@ export function apply(ctx) {
                         e.stopPropagation();
                         toggleExpand(node.id);
                         setSelected({ nodeId: node.id, childId: null });
+                        setSelectedEdgeId(null);
+                        setDebtQueueOpen(false);
+                        setUserFocused(true);
                       },
                     },
                     h("span", null, `${node.children.length} ${node.expandableLabel || "items"}`),
@@ -3052,6 +3692,9 @@ export function apply(ctx) {
                           onClick: (e) => {
                             e.stopPropagation();
                             setSelected({ nodeId: node.id, childId: child.id });
+                            setSelectedEdgeId(null);
+                            setDebtQueueOpen(false);
+                            setUserFocused(true);
                             setInspectorTab("overview");
                           },
                         },
