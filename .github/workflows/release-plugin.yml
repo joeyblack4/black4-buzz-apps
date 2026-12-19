@@ -1,0 +1,63 @@
+name: Release optional plugin
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Plugin folder name under plugins/
+        required: true
+        default: money-map
+        type: choice
+        options:
+          - money-map
+      channel:
+        description: Release channel
+        required: true
+        default: staging
+        type: choice
+        options:
+          - staging
+          - production
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify repo
+        run: npm run check
+      - name: Pack plugin bundle
+        id: pack
+        run: |
+          OUT=$(node scripts/pack.mjs "${{ inputs.app }}" --out-dir dist)
+          echo "$OUT"
+          ID=$(node -e 'console.log(JSON.parse(process.argv[1]).id)' "$OUT")
+          SHA=$(node -e 'console.log(JSON.parse(process.argv[1]).sha256)' "$OUT")
+          SHORT=$(git rev-parse --short=7 HEAD)
+          DATE=$(date -u +%Y-%m-%d)
+          TAG="${{ inputs.app }}-${{ inputs.channel }}-${DATE}-${SHORT}"
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.pack.outputs.tag }}"
+          APP="${{ inputs.app }}"
+          ID="${{ steps.pack.outputs.id }}"
+          SHA="${{ steps.pack.outputs.sha }}"
+          ASSET_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${APP}.json"
+          INSTALL_URL="buzz://plugin-install?id=${ID}&url=${ASSET_URL}&sha256=${SHA}"
+          FLAGS="--title ${TAG}"
+          if [ "${{ inputs.channel }}" = "staging" ]; then
+            FLAGS="$FLAGS --prerelease"
+          fi
+          gh release create "$TAG" "dist/${APP}.json" "dist/${APP}.sha256" $FLAGS --notes "Channel: ${{ inputs.channel }}\nPlugin ID: \`${ID}\`\nSHA-256: \`${SHA}\`\nInstall link: ${INSTALL_URL}"
+          echo "Install link: ${INSTALL_URL}" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,133 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  normalizeStatus,
+  matchesMode,
+  filterNodes,
+  filterEdges,
+  buildToolCounts,
+  collectLineage,
+  summarizeGraph,
+  formatAgentRef,
+} from "../src/money-map/model.js";
+import { computeLayout } from "../src/money-map/layout.js";
+import { resolveToolSpec } from "../packages/black4-app-kit/tools.js";
+
+describe("Money Map universal model & layout", () => {
+  const sampleGraph = {
+    businessId: "biz_meadowlark",
+    businessName: "Meadowlark Goods",
+    lanes: [
+      { id: "demand", title: "Demand & Ads", subtitle: "Paid & organic", order: 0 },
+      { id: "storefront", title: "Storefront", subtitle: "Ecommerce & checkout", order: 1 },
+      { id: "erp", title: "Fulfillment & ERP", subtitle: "Orders & warehouse", order: 2 },
+    ],
+    nodes: [
+      {
+        id: "ads-google",
+        laneId: "demand",
+        order: 0,
+        tool: "google-ads",
+        title: "Google Shopping & Search",
+        subtitle: "Primary acquisition",
+        status: "live",
+        connectionId: "conn_gads_1",
+        connectionHealth: "connected",
+      },
+      {
+        id: "store-shopify",
+        laneId: "storefront",
+        order: 0,
+        kind: "website",
+        tool: "shopify",
+        title: "meadowlarkgoods.example",
+        subtitle: "Shopify Plus storefront",
+        status: "live",
+        connectionId: "conn_shop_1",
+        connectionHealth: "connected",
+        children: [
+          {
+            id: "flow-checkout",
+            tool: "shopify",
+            title: "Checkout Webhook",
+            status: "live",
+            targetNodeIds: ["erp-acumatica"],
+          },
+          {
+            id: "flow-draft-quiz",
+            tool: "klaviyo",
+            title: "Bundle Quiz Capture",
+            status: "draft",
+            targetNodeIds: ["erp-acumatica"],
+          },
+        ],
+      },
+      {
+        id: "erp-acumatica",
+        laneId: "erp",
+        order: 0,
+        tool: "acumatica",
+        title: "Acumatica ERP",
+        subtitle: "Order sync & invoicing",
+        status: "risk",
+        externalId: "ACU-42",
+      },
+      {
+        id: "erp-sage-future",
+        laneId: "erp",
+        order: 1,
+        tool: "custom-wms",
+        title: "Regional WMS",
+        subtitle: "Planned connection",
+        status: "planned",
+      },
+    ],
+    edges: [
+      { id: "e1", from: "ads-google", to: "store-shopify", label: "UTM", status: "live" },
+      { id: "e2", from: "store-shopify", to: "erp-acumatica", label: "Orders", status: "risk" },
+    ],
+  };
+
+  it("normalizes legacy draft/decision statuses and filters generic view modes", () => {
+    assert.equal(normalizeStatus("draft"), "staged");
+    assert.equal(normalizeStatus("decision"), "attention");
+    assert.equal(matchesMode("draft", "staged"), true);
+    assert.equal(matchesMode("risk", "attention"), true);
+    assert.equal(matchesMode("planned", "planned"), true);
+    assert.equal(matchesMode("planned", "live"), false);
+  });
+
+  it("dynamically builds tool counts and resolves both built-in and unknown provider slugs", () => {
+    const counts = buildToolCounts(sampleGraph.nodes);
+    assert.ok(counts.some((c) => c.toolId === "shopify" && c.count === 1));
+    assert.ok(counts.some((c) => c.toolId === "klaviyo" && c.count === 1));
+    assert.equal(resolveToolSpec("shopify").name, "Shopify");
+    assert.equal(resolveToolSpec("google_analytics").id, "ga4");
+    assert.equal(resolveToolSpec("custom-wms").name, "Custom Wms");
+  });
+
+  it("filters nodes, edges, computes data-driven swimlane layout, child ports, and lineage", () => {
+    const stagedNodes = filterNodes(sampleGraph.nodes, { mode: "staged" });
+    assert.deepEqual(stagedNodes.map((n) => n.id), ["store-shopify"]);
+
+    const liveNodes = filterNodes(sampleGraph.nodes, { mode: "live" });
+    const liveIds = new Set(liveNodes.map((n) => n.id));
+    assert.equal(filterEdges(sampleGraph.edges, liveIds, "live").length, 2);
+
+    const layout = computeLayout(sampleGraph.lanes, sampleGraph.nodes, { "store-shopify": true });
+    assert.equal(layout.stageBoxes.length, 3);
+    assert.ok(layout.positions.has("store-shopify"));
+    assert.ok(layout.childPorts.has("flow-checkout"));
+
+    const lineage = collectLineage("store-shopify", sampleGraph.nodes, sampleGraph.edges, { nodeId: "store-shopify", childId: null }, { "store-shopify": true });
+    assert.ok(lineage.has("ads-google"));
+    assert.ok(lineage.has("erp-acumatica"));
+
+    const summary = summarizeGraph(sampleGraph);
+    assert.deepEqual(summary, { nodes: 4, children: 2, connected: 2, attention: 1 });
+
+    const ref = formatAgentRef(sampleGraph, sampleGraph.nodes[2], null, "Acumatica ERP");
+    assert.match(ref, /businessId: biz_meadowlark/);
+    assert.match(ref, /externalId: ACU-42/);
+  });
+});
