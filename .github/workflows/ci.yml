@@ -15,3 +15,15 @@ jobs:
           node-version: "22"
       - run: npm run check
       - run: npm run pack -- money-map
+      - name: Check out the minimum compatible Core
+        uses: actions/checkout@v4
+        with:
+          repository: joeyblack4/black4-buzz
+          ref: 2a0b749a6965ee5397828c418f7847624b9d665d
+          path: .core
+          persist-credentials: false
+      - run: npm ci
+      - name: Exercise the packed map against the Core bridge in offline Chrome
+        run: npm run test:paired
+        env:
+          CORE_PLUGIN: .core/plugins/black4/plugin.js

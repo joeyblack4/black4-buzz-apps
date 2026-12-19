@@ -26,8 +26,10 @@ function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
   let handle = null;
   let offHandle = null;
   let offReflect = null;
+  let offService = null;
   let stopped = false;
   let cachedState = null;
+  let visit = 0;
   const listeners = new Set();
 
   const lookup = (name) => {
@@ -39,6 +41,7 @@ function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
   };
 
   const emit = () => {
+    visit++;
     cachedState = null;
     for (const fn of listeners) {
       try {
@@ -80,6 +83,10 @@ function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
   };
 
   connect();
+  // Buzz publishes service additions and removals on the Cordis context.
+  offService = ctx.on?.("internal/service", name => {
+    if (name === "black4App") connect();
+  });
   if (typeof ctx?.reflect?.subscribe === "function") {
     try {
       offReflect = ctx.reflect.subscribe((name) => {
@@ -94,7 +101,8 @@ function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
     if (cachedState) return cachedState;
     if (!handle) {
       cachedState = Object.freeze({
-        hasCore: false,
+        hasCore: Boolean(provider),
+        incompatible: Boolean(provider),
         active: false,
         SignInPrompt: null,
         ...EMPTY_BRIDGE_SNAPSHOT,
@@ -116,6 +124,9 @@ function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
     })();
     cachedState = Object.freeze({
       hasCore: true,
+      visit,
+      supportsAccessCheck: typeof handle.checkMoneyMapAccess === "function",
+      moneyMapAccess: raw.moneyMapAccess ?? null,
       active,
       SignInPrompt: handle.SignInPrompt ?? null,
       status: raw.status ?? "starting",
@@ -135,6 +146,12 @@ function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
       return () => listeners.delete(listener);
     },
     getSnapshot,
+    async checkMoneyMapAccess(snapshot) {
+      if (snapshot !== getSnapshot() || !snapshot.active || !snapshot.supportsAccessCheck) return null;
+      const access = await handle.checkMoneyMapAccess();
+      if (snapshot !== getSnapshot() || !snapshot.activeBusinessId) return null;
+      return access === "edit" || access === "view" ? access : null;
+    },
     async call(toolName, args = {}) {
       if (!handle || !handle.active?.()) {
         throw Object.assign(new Error("Sign in to Black 4 Core to continue."), { code: "offline" });
@@ -154,6 +171,8 @@ function createBlack4AppClient(ctx, { pluginId, version = 1 }) {
         offReflect?.();
       } catch {}
       offReflect = null;
+      offService?.();
+      offService = null;
       detach();
       provider = null;
       cachedState = null;
@@ -1631,7 +1650,7 @@ export function apply(ctx) {
   });
 
   // Shared Black 4 Core bridge client (handles auth, business resolution, scoped MCP calls)
-  const appClient = createBlack4AppClient(ctx, { pluginId: PLUGIN_ID, version: 1 });
+  const appClient = createBlack4AppClient(ctx, { pluginId: PLUGIN_ID, version: 2 });
   ctx.effect(() => () => appClient.dispose());
 
   // -------------------------------------------------------------------------
@@ -1699,13 +1718,129 @@ export function apply(ctx) {
       appClient.getSnapshot
     );
 
-    const [manualBusinessId, setManualBusinessId] = useState(null);
-    const [mapKey, setMapKey] = useState("primary");
+    // Guard States (Shared Black 4 App Foundation)
+    // -----------------------------------------------------------------------
+    if (!bridge.hasCore) {
+      return h(
+        "div",
+        { className: "mm-root" },
+        h(
+          "div",
+          { className: "mm-state-shell" },
+          h(
+            "div",
+            { className: "mm-state-card" },
+            h("div", { className: "mm-title" }, "Black 4 Core required"),
+            h(
+              "div",
+              { className: "mm-sub", style: { whiteSpace: "normal", lineHeight: 1.45 } },
+              "Money Map shares sign-in, business context, and live connections with Black 4 Core. Install or update Black 4 Core (with the black4App bridge) and reload."
+            )
+          )
+        )
+      );
+    }
+
+    if (bridge.incompatible || !bridge.supportsAccessCheck) {
+      return message("Update Black 4 Core", "This map requires a newer Black 4 Core. Update it before opening the map.");
+    }
+    if (!bridge.active) {
+      return h(
+        "div",
+        { className: "mm-root" },
+        h(
+          "div",
+          { className: "mm-state-shell" },
+          h(
+            "div",
+            { className: "mm-state-card" },
+            h("div", { className: "mm-title" }, "Sign in to Black 4"),
+            h(
+              "div",
+              { className: "mm-sub", style: { whiteSpace: "normal", lineHeight: 1.45 } },
+              bridge.status === "starting"
+                ? "Connecting to Black 4…"
+                : "Sign in through Black 4 Core to view and collaborate on your business's live Money Map."
+            ),
+            bridge.SignInPrompt ? h(bridge.SignInPrompt) : null
+          )
+        )
+      );
+    }
+
+    if (!bridge.activeBusinessId || !bridge.moneyMapAccess) {
+      return message("Map access required", "Select a business with Money Map access in Black 4 Core. If you just received access, reconnect Core.");
+    }
+    // Remount even on a same-business account change or an A → B → A switch.
+    return h(GrantedVisit, { key: bridge.visit, bridge });
+  }
+
+  function message(title, text, retry) {
+    return h("div", { className: "mm-root" },
+      h("div", { className: "mm-state-shell" }, h("div", { className: "mm-state-card" },
+        h("div", { className: "mm-title" }, title), h("p", null, text),
+        retry && h("button", { type: "button", className: "mm-btn", onClick: retry }, "Retry"))));
+  }
+
+  function GrantedVisit({ bridge }) {
+    const [access, setAccess] = useState("checking");
+    const [attempt, retry] = useState(0);
+    const blocked = useRef(false);
+    const deny = useCallback(() => {
+      blocked.current = true;
+      setAccess(null);
+    }, []);
+    useEffect(() => {
+      let alive = true;
+      let pending = false;
+      let deadline;
+      async function verify() {
+        if (!alive || blocked.current || pending || document.hidden) return;
+        pending = true;
+        // A stalled request must retire the graph even if the network never returns.
+        deadline = setTimeout(() => { if (alive) deny(); }, 10000);
+        let value;
+        try { value = await appClient.checkMoneyMapAccess(bridge); } catch {}
+        clearTimeout(deadline);
+        pending = false;
+        if (!alive || blocked.current) return;
+        if (!value) deny();
+        else if (!document.hidden) setAccess(value);
+      }
+      function resume() {
+        if (!alive || blocked.current) return;
+        setAccess("checking");
+        void verify();
+      }
+      void verify();
+      const timer = setInterval(verify, 30000);
+      document.addEventListener("visibilitychange", resume);
+      window.addEventListener("focus", verify);
+      return () => {
+        alive = false;
+        clearTimeout(deadline);
+        clearInterval(timer);
+        document.removeEventListener("visibilitychange", resume);
+        window.removeEventListener("focus", verify);
+      };
+    }, [attempt, bridge, deny]);
+    if (access === "checking") return message("Checking map access…", "");
+    if (!access) return message("Map unavailable", "Check access in Black 4 Core and try again.", () => {
+      blocked.current = false;
+      setAccess("checking");
+      retry(value => value + 1);
+    });
+    return h(MapCanvas, { key: access, bridge, canEdit: access === "edit", deny });
+  }
+
+  function MapCanvas({ bridge, canEdit, deny }) {
+    const businessId = bridge.activeBusinessId;
+    const businessName = bridge.activeBusinessName;
+    const mapKey = "primary";
     const [graph, setGraph] = useState(null);
     const [loading, setLoading] = useState(false);
     const [syncing, setSyncing] = useState(false);
     const [savingNote, setSavingNote] = useState(false);
-    const [error, setError] = useState(null);
     const [notice, setNotice] = useState(null);
 
     const [mode, setMode] = useState("all");
@@ -1725,33 +1860,23 @@ export function apply(ctx) {
     const fitBusinessRef = useRef(null);
     const loadSeqRef = useRef(0);
 
-    // Reset manual override whenever the user switches Buzz communities
-    const prevOriginRef = useRef(bridge.origin);
-    useEffect(() => {
-      if (prevOriginRef.current !== bridge.origin) {
-        prevOriginRef.current = bridge.origin;
-        setManualBusinessId(null);
-        setMapKey("primary");
-      }
-    }, [bridge.origin]);
-
-    const { businessId, businessName } = useMemo(
-      () => resolvePluginBusiness(bridge, manualBusinessId),
-      [bridge, manualBusinessId]
-    );
-
     const loadMap = useCallback(
       async (targetBusinessId = businessId, targetMapKey = mapKey, { preserveSelection = false } = {}) => {
-        if (!bridge.active || !targetBusinessId) return;
+        if (appClient.getSnapshot() !== bridge || !targetBusinessId) return;
         const seq = ++loadSeqRef.current;
         setLoading(true);
-        setError(null);
         try {
-          const data = await appClient.call("get_money_map", {
+          const response = await appClient.call("get_money_map", {
             businessId: targetBusinessId,
             mapKey: targetMapKey,
           });
+          const data = response?.data ?? response;
           if (seq !== loadSeqRef.current) return;
+          if (appClient.getSnapshot() !== bridge) return;
+          if (data?.businessId !== businessId || data?.mapKey !== mapKey || !Array.isArray(data.nodes)) {
+            deny();
+            return;
+          }
           setGraph(data);
           if (!preserveSelection) {
             const initExp = {};
@@ -1767,22 +1892,18 @@ export function apply(ctx) {
             fitBusinessRef.current = null;
           }
         } catch (err) {
-          if (seq !== loadSeqRef.current) return;
-          setError(String(err?.message || err || "Could not load Money Map."));
+          deny();
         } finally {
           if (seq === loadSeqRef.current) setLoading(false);
         }
       },
-      [bridge.active, businessId, mapKey]
+      [bridge, businessId, mapKey, deny]
     );
 
     useEffect(() => {
-      if (!bridge.active || !businessId) {
-        setGraph(null);
-        return;
-      }
       void loadMap(businessId, mapKey);
-    }, [bridge.active, businessId, mapKey, loadMap]);
+      return () => { ++loadSeqRef.current; };
+    }, [businessId, mapKey, loadMap]);
 
     // Derived graph views
     const visibleNodes = useMemo(
@@ -1930,9 +2051,8 @@ export function apply(ctx) {
     };
 
     const handleSyncConnections = async () => {
-      if (!businessId || syncing) return;
+      if (!canEdit || !graph || appClient.getSnapshot() !== bridge || !businessId || syncing) return;
       setSyncing(true);
-      setError(null);
       setNotice(null);
       try {
         const res = await appClient.call("update_money_map", {
@@ -1943,7 +2063,7 @@ export function apply(ctx) {
         setNotice(res?.summary || "Synced live Black 4 connections.");
         await loadMap(businessId, mapKey, { preserveSelection: true });
       } catch (err) {
-        setError(String(err?.message || err || "Could not sync connections."));
+        deny();
       } finally {
         setSyncing(false);
       }
@@ -1952,9 +2072,8 @@ export function apply(ctx) {
     const handleAddNote = async () => {
       const text = draftNote.trim();
       const targetId = selected?.childId || selected?.nodeId;
-      if (!text || !targetId || !businessId || savingNote) return;
+      if (!canEdit || appClient.getSnapshot() !== bridge || !text || !targetId || !businessId || savingNote) return;
       setSavingNote(true);
-      setError(null);
       try {
         await appClient.call("update_money_map", {
           businessId,
@@ -1962,12 +2081,11 @@ export function apply(ctx) {
           action: "add_note",
           nodeId: targetId,
           noteText: text,
-          author: bridge.account?.name || bridge.account?.email || "User",
         });
         setDraftNote("");
         await loadMap(businessId, mapKey, { preserveSelection: true });
       } catch (err) {
-        setError(String(err?.message || err || "Could not save note."));
+        deny();
       } finally {
         setSavingNote(false);
       }
@@ -1998,75 +2116,6 @@ export function apply(ctx) {
       if (!selectedNode || !selected?.childId) return null;
       return (selectedNode.children || []).find((c) => c.id === selected.childId) || null;
     }, [selectedNode, selected]);
-
-    // -----------------------------------------------------------------------
-    // Guard States (Shared Black 4 App Foundation)
-    // -----------------------------------------------------------------------
-    if (!bridge.hasCore) {
-      return h(
-        "div",
-        { className: "mm-root" },
-        h(
-          "div",
-          { className: "mm-state-shell" },
-          h(
-            "div",
-            { className: "mm-state-card" },
-            h("div", { className: "mm-title" }, "Black 4 Core required"),
-            h(
-              "div",
-              { className: "mm-sub", style: { whiteSpace: "normal", lineHeight: 1.45 } },
-              "Money Map shares sign-in, business context, and live connections with Black 4 Core. Install or update Black 4 Core (with the black4App bridge) and reload."
-            )
-          )
-        )
-      );
-    }
-
-    if (!bridge.active) {
-      return h(
-        "div",
-        { className: "mm-root" },
-        h(
-          "div",
-          { className: "mm-state-shell" },
-          h(
-            "div",
-            { className: "mm-state-card" },
-            h("div", { className: "mm-title" }, "Sign in to Black 4"),
-            h(
-              "div",
-              { className: "mm-sub", style: { whiteSpace: "normal", lineHeight: 1.45 } },
-              bridge.status === "starting"
-                ? "Connecting to Black 4…"
-                : "Sign in through Black 4 Core to view and collaborate on your business's live Money Map."
-            ),
-            bridge.SignInPrompt ? h(bridge.SignInPrompt) : null
-          )
-        )
-      );
-    }
-
-    if (!businessId) {
-      return h(
-        "div",
-        { className: "mm-root" },
-        h(
-          "div",
-          { className: "mm-state-shell" },
-          h(
-            "div",
-            { className: "mm-state-card" },
-            h("div", { className: "mm-title" }, "No business available"),
-            h(
-              "div",
-              { className: "mm-sub", style: { whiteSpace: "normal", lineHeight: 1.45 } },
-              "Your Black 4 account has no businesses assigned yet. Open Black 4 Settings or switch to a customer community."
-            )
-          )
-        )
-      );
-    }
 
     // -----------------------------------------------------------------------
     // SVG Edges & Child Wires
@@ -2296,18 +2345,6 @@ export function apply(ctx) {
                 }),
                 copiedId === target.id ? "Copied" : "Copy for agent"
               ),
-              isPlanned
-                ? h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "mm-btn",
-                      onClick: () => appClient.openWorkspace({ businessId, tab: "tools" }),
-                      title: "Open Business Tools in Black 4 Core to connect this integration",
-                    },
-                    "Connect tool"
-                  )
-                : null,
               target.url && /^https?:\/\//i.test(target.url)
                 ? h(
                     "a",
@@ -2596,7 +2633,7 @@ export function apply(ctx) {
                 ? h(
                     "div",
                     { style: { fontSize: 12.5, color: "var(--text-metadata)", padding: "8px 0" } },
-                    "No notes on this object yet. Notes saved here persist in Platform Control and are visible to teammates and all local & cloud agents."
+                    "No notes yet. Notes here are shared with people and agents who have access to this map."
                   )
                 : notes.map((n) =>
                     h(
@@ -2611,7 +2648,7 @@ export function apply(ctx) {
                       h("div", { style: { fontSize: 12.5, lineHeight: 1.45, color: "var(--text-standard)" } }, n.text)
                     )
                   ),
-              h("textarea", {
+              canEdit && h("textarea", {
                 className: "mm-textarea",
                 rows: 3,
                 placeholder: `Add optimization note or decision for ${target.title}…`,
@@ -2621,7 +2658,7 @@ export function apply(ctx) {
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") void handleAddNote();
                 },
               }),
-              h(
+              canEdit && h(
                 "button",
                 {
                   type: "button",
@@ -2672,30 +2709,14 @@ export function apply(ctx) {
               "div",
               { style: { display: "flex", alignItems: "center", gap: 8 } },
               h("span", { className: "mm-title" }, graph?.title || "Money Map"),
-              bridge.businesses.length > 1
-                ? h(
-                    "select",
-                    {
-                      className: "mm-biz-select",
-                      "aria-label": "Select business",
-                      value: businessId,
-                      onChange: (e) => {
-                        setManualBusinessId(e.target.value);
-                        setMapKey("primary");
-                      },
-                    },
-                    bridge.businesses.map((b) =>
-                      h("option", { key: b.businessId, value: b.businessId }, b.name || b.businessId)
-                    )
-                  )
-                : h("span", { className: "mm-mono-chip" }, businessName || businessId)
+              h("span", { className: "mm-mono-chip" }, businessName || businessId)
             ),
             h(
               "div",
               { className: "mm-sub" },
               loading && !graph
                 ? "Loading live map from Platform Control…"
-                : `${counts.nodes} systems · ${counts.children} nested items · ${counts.connected} connected${counts.attention > 0 ? ` · ${counts.attention} need attention` : ""}${graph?.persisted === false ? " · auto-skeleton (click Sync or ask an agent to inspect)" : ""}`
+                : `${counts.nodes} systems · ${counts.children} nested items · ${counts.connected} connected${counts.attention > 0 ? ` · ${counts.attention} need attention` : ""}${graph?.persisted === false ? " · starter map" : ""}`
             )
           )
         ),
@@ -2785,7 +2806,7 @@ export function apply(ctx) {
             { type: "button", className: "mm-btn mm-btn-icon", onClick: () => zoomBy(1.16), title: "Zoom in" },
             h(SvgIcon, { paths: ["M12 5v14", "M5 12h14"], size: 13 })
           ),
-          h(
+          canEdit && graph && h(
             "button",
             {
               type: "button",
@@ -2810,18 +2831,7 @@ export function apply(ctx) {
         )
       ),
 
-      error
-        ? h(
-            "div",
-            { className: "mm-banner", "data-tone": "error" },
-            h("span", null, error),
-            h(
-              "button",
-              { type: "button", className: "mm-btn", onClick: () => void loadMap(businessId, mapKey) },
-              "Retry"
-            )
-          )
-        : notice
+      notice
         ? h(
             "div",
             { className: "mm-banner", "data-tone": "info" },
