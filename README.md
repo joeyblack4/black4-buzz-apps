@@ -24,3 +24,13 @@ npm run check   # Verify fresh builds, JS syntax, guards, and unit tests
 npm run pack -- money-map   # Emit dist/money-map.json + SHA-256
 CORE_PLUGIN=/path/to/black4-core.json npm run test:paired # Offline Chrome, fictional records
 ```
+
+## Build and refresh a business path
+
+Keep the plan and the map in private, business-scoped storage. Neither belongs in this repository. Start from an unfiltered `get_money_map` call for the active business and save its exact arguments and result as `{"request":{...},"response":{...}}`. Use the primary map. Never use a search result, a question list or a child read as a snapshot.
+
+1. Identify the outcome, including offline steps. Match the source account ID for each step. Use verified transaction keys and check a counterexample before calling a link observed. Record gaps where input, payment or execution is unknown.
+2. Draft a JSON plan with `businessId`, `mapKey`, `expectedRevision`, node patches, edges and named paths. A path is an ordered list of existing or proposed node IDs. Each consecutive pair needs an explicit directed edge with a summary. Use `kind: "gap"` and `status: "planned"` when the join is missing. The longest path opens first. All paths restores the full canvas.
+3. Use flat node attributes for `Owner`, `Expected`, `Evidence basis`, `Checked`, `Missing`, `Next check`, `Baseline`, `Outcome`, `Job`, `Job ID` and `Short label`. A shared `Decision` groups flagged records and links. Smaller numeric `Priority` sorts first. Only label an observed source key as an external ID.
+4. Run `node scripts/plan-inspector.mjs snapshot.json plan.json > preview.json` in a protected directory using the script's actual path. The script is offline. Review the changed IDs, links and proposed fields with the operator. Retain the previous snapshot for rollback. Omitted records and attributes are preserved. Explicit patches replace the corresponding fields.
+5. After approval and with Edit access, pass the non-null `write` result to `update_money_map`. Never retry a conflict by merely changing the revision. Re-read, compare human edits, and reconcile. Read back the saved map, check notes and IDs, then confirm a second compilation proposes no write. Refresh in Buzz reads the stored map. A new investigation requires fresh source checks.

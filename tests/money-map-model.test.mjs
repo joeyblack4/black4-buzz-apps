@@ -184,3 +184,38 @@ describe("Money Map universal model & layout", () => {
     assert.ok(backward.labelY > Math.max(fromBox.y, toBox.y));
   });
 });
+
+import { mapRoutes, mapDecisions } from "../src/money-map/model.js";
+
+it("traces only visible steps and rolls up records by the operator's decision", () => {
+  const nodes = [
+    { id:"order", title:"Order", status:"risk", attributes:{"Path / Online":2, Decision:"Reconcile"},
+      children:[{id:"line", status:"attention"}] },
+    { id:"cart", title:"Checkout", status:"live", attributes:{"Path / Online":1, Decision:"Reconcile"} },
+    { id:"offline", title:"Phone", status:"attention", attributes:{"Path / Phone":1, Priority:1} }
+  ];
+  const edges = [{id:"retry",fromNodeId:"order",toNodeId:"cart",status:"risk"}];
+  assert.deepEqual(mapRoutes({nodes})[0].steps.map(n=>n.id), ["cart","order"]);
+  const groups = mapDecisions({nodes,edges});
+  assert.equal(groups.length,2);
+  assert.equal(groups[0].title,"Phone");
+  assert.equal(groups[1].count,3);
+  assert.equal(groups[1].members.size,2);
+  const restricted = {nodes:nodes.slice(1),edges};
+  assert.equal(mapDecisions(restricted).length,1);
+  assert.equal(mapRoutes(restricted)[0].steps.length,1);
+  const ref = formatAgentRef({businessId:"example",revision:3},nodes[0],nodes[0].children[0],"Shop");
+  assert.match(ref,/nodeId: order, revision: 3, childId: line/);
+});
+
+import { traceLayout, traceEdge } from "../src/money-map/layout.js";
+it("wraps a long path without crossing the prior row or losing expanded children", () => {
+  const nodes = Array.from({length:8},(_,i)=>({id:String(i),children:[{id:"child-"+i}]}));
+  const grid = traceLayout(nodes,{"2":true});
+  const boxes = nodes.map(n=>grid.positions.get(n.id));
+  assert.ok(grid.childPorts.get("child-2").y < boxes[3].y);
+  assert.ok(boxes[3].y > boxes[2].y + boxes[2].h);
+  assert.equal(traceEdge(boxes[2],boxes[3]).arrow,"↓");
+  assert.equal(traceEdge(boxes[3],boxes[4]).arrow,"←");
+  assert.equal(traceEdge(boxes[6],boxes[7]).arrow,"→");
+});
