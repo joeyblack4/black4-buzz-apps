@@ -1,4 +1,4 @@
-// Money Map (ai.black4.money-map) — Entry Point & Workspace Canvas
+// Business Map (ai.black4.money-map) — Entry Point & Workspace Canvas
 // Shared optional Black 4 Buzz plugin over Core's `black4App` bridge.
 
 export const inject = ["react", "pages", "relay"];
@@ -778,7 +778,7 @@ export function apply(ctx) {
   }
 
   // -------------------------------------------------------------------------
-  // Main Money Map Workspace Component
+  // Main Business Map Workspace Component
   // -------------------------------------------------------------------------
   function MoneyMapPage() {
     const bridge = useSyncExternalStore(
@@ -803,7 +803,7 @@ export function apply(ctx) {
             h(
               "div",
               { className: "mm-sub", style: { whiteSpace: "normal", lineHeight: 1.45 } },
-              "Money Map shares sign-in, business context, and live connections with Black 4 Core. Install or update Black 4 Core (with the black4App bridge) and reload."
+              "Install or update Black 4 Core, then reload Business Map. Core provides your sign-in and business connections."
             )
           )
         )
@@ -829,7 +829,7 @@ export function apply(ctx) {
               { className: "mm-sub", style: { whiteSpace: "normal", lineHeight: 1.45 } },
               bridge.status === "starting"
                 ? "Connecting to Black 4…"
-                : "Sign in through Black 4 Core to view and collaborate on your business's live Money Map."
+                : "Sign in through Black 4 Core to open Business Map."
             ),
             bridge.SignInPrompt ? h(bridge.SignInPrompt) : null
           )
@@ -838,7 +838,7 @@ export function apply(ctx) {
     }
 
     if (!bridge.activeBusinessId || !bridge.moneyMapAccess) {
-      return message("Map access required", "Select a business with Money Map access in Black 4 Core. If you just received access, reconnect Core.");
+      return message("Map access required", "In Black 4 Core, select a business where you have map access. If you just received access, reconnect Core.");
     }
     // Remount even on a same-business account change or an A → B → A switch.
     return h(GrantedVisit, { key: bridge.visit, bridge });
@@ -988,7 +988,7 @@ export function apply(ctx) {
             deny();
             return;
           }
-          setGraph(data);
+          setGraph({ ...data, title: mapDisplayTitle(data.title) });
           mergeKnownMaps(data);
           if (!preserveSelection) {
             const initExp = {};
@@ -1035,7 +1035,7 @@ export function apply(ctx) {
             deny();
             return;
           }
-          setCompareGraph(data);
+          setCompareGraph({ ...data, title: mapDisplayTitle(data.title) });
           mergeKnownMaps(data);
           if (!preserveExpanded) {
             const initExp = {};
@@ -2059,7 +2059,7 @@ export function apply(ctx) {
     }
 
     // -----------------------------------------------------------------------
-    // Render Full Money Map Workspace
+    // Render Full Business Map Workspace
     // -----------------------------------------------------------------------
     const hasMultipleMaps = availableMaps.length > 1;
     const inspectorOpen = Boolean(debtQueueOpen || selectedEdgeId || selectedNode);
@@ -2199,7 +2199,7 @@ export function apply(ctx) {
             h(
               "div",
               { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
-              h("span", { className: "mm-title" }, compareMode ? "Side-by-side compare" : graph?.title || "Money Map"),
+              h("span", { className: "mm-title" }, compareMode ? "Side-by-side compare" : graph?.title || "Business Map"),
               h("span", { className: "mm-mono-chip" }, businessName || businessId),
               !compareMode && frontierSummary.total > 0
                 ? h(
@@ -2382,7 +2382,7 @@ export function apply(ctx) {
                 type: "button",
                 className: "mm-btn",
                 onClick: () => leftControllerRef.current?.fitToView(),
-                title: "Fit entire Money Map to view",
+                title: "Fit the entire map to view",
                 style: { minWidth: 54, fontVariantNumeric: "tabular-nums" },
               },
               `${leftScalePct}%`
@@ -2407,7 +2407,7 @@ export function apply(ctx) {
                 className: "mm-btn",
                 disabled: syncing,
                 onClick: () => void handleSyncConnections(compareMode ? activeSide : "left"),
-                title: "Sync live Black 4 connections & warehouse onto this Money Map",
+                title: "Sync Black 4 connections and warehouse data to this map",
               },
               syncing ? "Syncing…" : "Sync connections"
             ),
@@ -2423,7 +2423,7 @@ export function apply(ctx) {
                   void loadCompareMap(businessId, compareMapKey, { preserveExpanded: true });
                 }
               },
-              title: "Reload latest Money Map from Platform Control",
+              title: "Reload the latest saved map",
             },
             loading || compareLoading ? "Loading…" : "Refresh"
           )
@@ -2645,7 +2645,7 @@ export function apply(ctx) {
 
   ctx.pages.register({
     id: "map",
-    title: "Money Map",
+    title: "Business Map",
     primary: true,
     layout: "workspace",
     component: MoneyMapPage,

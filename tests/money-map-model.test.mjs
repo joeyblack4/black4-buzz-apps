@@ -19,7 +19,7 @@ import {
 import { computeLayout, routeEdgeGeometry } from "../src/money-map/layout.js";
 import { resolveToolSpec } from "../packages/black4-app-kit/tools.js";
 
-describe("Money Map universal model & layout", () => {
+describe("Business Map universal model & layout", () => {
   const sampleGraph = {
     businessId: "biz_meadowlark",
     businessName: "Meadowlark Goods",
@@ -222,7 +222,17 @@ it("wraps a long path without crossing the prior row or losing expanded children
 
 import { listAvailableMaps, pickCompareMapKey, findRelatedNodeIds } from "../src/money-map/model.js";
 
-describe("Money Map multi-view switcher & side-by-side compare helpers", () => {
+describe("Business Map multi-view switcher & side-by-side compare helpers", () => {
+  it("displays the old default as Business Map without rewriting custom titles or stored records", () => {
+    const graph = { mapKey: "primary", title: "Money Map", availableMaps: [
+      { mapKey: "other", title: "Money Map" },
+      { mapKey: "custom", title: "Money Map for Finance" },
+    ] };
+    assert.deepEqual(listAvailableMaps(graph).map(m => m.title), ["Business Map", "Business Map", "Money Map for Finance"]);
+    assert.equal(graph.title, "Money Map");
+    assert.equal(graph.availableMaps[0].title, "Money Map");
+  });
+
   it("lists availableMaps deduplicated with primary first and live title/revision winning", () => {
     const graph = {
       businessId: "biz_meadowlark",

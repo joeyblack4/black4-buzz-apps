@@ -59,8 +59,9 @@ try {
         if(test.mode==="slow")await new Promise(resolve=>test.release=resolve);
         if(test.mode==="deny")throw Error("Access denied");
         const reqKey=args.mapKey||"primary";
+        const primaryTitle=test.mode==="legacy-title"?"Money Map":id+" private map";
         const availableMaps=[
-          {mapKey:"primary",title:id+" private map",revision:4},
+          {mapKey:"primary",title:primaryTitle,revision:4},
           {mapKey:"blueprint",title:id+" v2 blueprint",revision:2}
         ];
         if(reqKey==="blueprint"){
@@ -71,7 +72,7 @@ try {
               {id:"bp-seq",title:"Follow-up sequence",laneId:"stage",status:"staged",children:[]}],
             lanes:[{id:"stage",title:"Staged rollout"}],edges:[{id:"bp-e1",fromNodeId:"bp-router",toNodeId:"bp-seq",label:"Routes",status:"staged"}],notes:[]});
         }
-        return reply({businessId:test.mode==="wrong"?"wrong":id,mapKey:"primary",title:id+" private map",
+        return reply({businessId:test.mode==="wrong"?"wrong":id,mapKey:"primary",title:primaryTitle,
           revision:4,availableMaps,
           nodes:[{id:"sales",name:id+" sales",title:id+" sales",laneId:"sales",status:"live",externalId:"WF-SHARED-1",children:[],attributes:{"Path / Orders":1}},
             {id:"ship",title:"Dispatch",laneId:"sales",status:"attention",attributes:{"Path / Orders":2,Owner:"Logistics",Decision:"Check dispatch"}}],
@@ -82,7 +83,7 @@ try {
     provider=null;
     test.restart=()=>{provider=current;reflectChanged("black4App")};
     test.remove=()=>{provider=null;reflectChanged("black4App")};
-    apply({react:window.React,effect:fn=>fn(),pages:{register:v=>Page=v.component},
+    apply({react:window.React,effect:fn=>fn(),pages:{register:v=>{test.pageTitle=v.title;Page=v.component}},
       reflect:{get:()=>provider},on:(event,fn)=>{if(event==="internal/service")reflectChanged=fn}});
     window.createRoot(document.body.appendChild(document.createElement("div"))).render(window.React.createElement(Page));
   },{core,app});
@@ -164,6 +165,13 @@ try {
   await button("Single view").click();
   await expect("Alpine v2 blueprint");
   await page.getByLabel("Map view").selectOption("primary");
+  await expect("Alpine private map");
+  assert.equal(await page.evaluate(()=>test.pageTitle),"Business Map");
+  await page.evaluate(()=>test.change("Birch","legacy-title"));
+  await page.locator(".mm-title").filter({hasText:/^Business Map$/}).waitFor();
+  await absent("Money Map");
+  assert.equal(await page.evaluate(()=>test.writes.length),2);
+  await page.evaluate(()=>test.change("Alpine"));
   await expect("Alpine private map");
   await page.clock.install();
   await page.evaluate(()=>{test.polls=0;test.recheck("stall");test.recheck("stall")});

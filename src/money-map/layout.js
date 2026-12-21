@@ -1,4 +1,4 @@
-// Pure dynamic swimlane layout engine for Money Map.
+// Pure dynamic swimlane layout engine for Business Map.
 // Driven entirely by the map's data-defined `lanes[]` — works for any business model.
 
 export const CARD_W = 282;

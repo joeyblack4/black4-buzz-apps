@@ -6,7 +6,9 @@ Optional Black 4 plugins for [Buzz](https://github.com/block/buzz-app), sharing 
 
 | Plugin | ID | Description |
 | --- | --- | --- |
-| **Money Map** | `ai.black4.money-map` | Live interactive map of how any business's websites, forms, ads, CRM workflows, emails, reps, fulfillment, warehouse, and ERP connect — backed by Platform Control so humans, local agents, and cloud agents share one live source of truth. |
+| **Black 4 Business Map** | `ai.black4.money-map` | Follow a customer journey across your tools. See what information moves, who takes over at each step, and where a handoff needs attention. |
+
+Open **Business Map** from the Buzz desktop sidebar after selecting your business in Black 4 Core. The plugin keeps the original Money Map ID so existing installations can update in place. Installing it does not grant access. An administrator must grant View or Edit for each person and business. Older Core versions call this permission **Money Map**.
 
 ## Shared Architecture
 
