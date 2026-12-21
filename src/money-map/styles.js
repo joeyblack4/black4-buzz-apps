@@ -810,4 +810,153 @@ export const MONEY_MAP_CSS = `
 .mm-step-number {color:var(--text-link,#3073c4); font-size:13px; font-variant-numeric:tabular-nums}
 .mm-canvas-viewport[data-tracing="true"] .mm-node-title {font-size:16px;font-weight:600;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .mm-canvas-viewport[data-tracing="true"] .mm-node-sub {font-size:13px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.mm-map-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.mm-map-select {
+  height: 30px;
+  max-width: 240px;
+  padding: 0 26px 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.22));
+  background: var(--surface-panel, #ffffff);
+  color: var(--text-standard);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  text-overflow: ellipsis;
+}
+.mm-map-select:hover,
+.mm-map-select:focus {
+  border-color: var(--border-focus, var(--text-standard));
+}
+.mm-map-select option {
+  background: var(--surface-panel, #ffffff);
+  color: var(--text-standard, #18181b);
+}
+.mm-compare-grid {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1px;
+  background: var(--border-standard, rgba(128,128,128,0.22));
+  overflow: hidden;
+}
+@media (max-width: 900px) {
+  .mm-compare-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+.mm-compare-pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface-base, #f6f6f7);
+}
+.mm-pane-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--surface-panel, #ffffff);
+  border-bottom: 1px solid var(--border-standard, rgba(128,128,128,0.16));
+  flex-wrap: wrap;
+  z-index: 16;
+}
+.mm-pane-bar[data-active-pane="true"] {
+  box-shadow: inset 0 -2px 0 var(--accent-9, #5f55fa);
+}
+.mm-pane-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.mm-pane-tag {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--surface-inset, rgba(128,128,128,0.1));
+  color: var(--text-subtle);
+  flex-shrink: 0;
+}
+.mm-pane-bar[data-active-pane="true"] .mm-pane-tag {
+  background: color-mix(in srgb, var(--accent-9, #5f55fa) 14%, transparent);
+  color: var(--accent-9, #5f55fa);
+}
+.mm-pane-meta {
+  font-size: 11px;
+  color: var(--text-metadata, var(--text-subtle));
+  white-space: nowrap;
+}
+.mm-pane-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.mm-pane-controls .mm-btn {
+  height: 26px;
+  font-size: 11.5px;
+  padding: 0 8px;
+}
+.mm-pane-controls .mm-btn-icon {
+  width: 26px;
+  padding: 0;
+}
+.mm-pane-bar .mm-map-select {
+  height: 26px;
+  max-width: 220px;
+  font-size: 11.5px;
+}
+.mm-pane-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--surface-base, #f6f6f7) 75%, transparent);
+  color: var(--text-subtle);
+  font-size: 12.5px;
+  z-index: 19;
+  pointer-events: none;
+}
+.mm-workspace[data-compare="true"] .mm-inspector {
+  flex: 0 0 332px;
+  width: 332px;
+  max-width: 34vw;
+}
+.mm-node[data-related="true"] {
+  border-color: var(--accent-9, #5f55fa);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-9, #5f55fa) 22%, transparent), 0 6px 18px rgba(0,0,0,0.08);
+  z-index: 7;
+}
+.mm-related-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-9, #5f55fa) 14%, transparent);
+  color: var(--accent-9, #5f55fa);
+}
 `;
