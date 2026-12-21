@@ -209,6 +209,15 @@ it("traces only visible steps and rolls up records by the operator's decision", 
 });
 
 import { traceLayout, traceEdge } from "../src/money-map/layout.js";
+it("keeps the next step connected on narrow and medium canvases", () => {
+  const nodes = ["a","b","c","d"].map(id=>({id}));
+  for (const [columns,expected] of [[1,["↓","↓","↓"]], [2,["→","↓","←"]]]) {
+    const {positions} = traceLayout(nodes,{},columns);
+    const boxes = nodes.map(n=>positions.get(n.id));
+    assert.deepEqual(boxes.slice(1).map((box,i)=>traceEdge(boxes[i],box).arrow), expected);
+  }
+});
+
 it("wraps a long path without crossing the prior row or losing expanded children", () => {
   const nodes = Array.from({length:8},(_,i)=>({id:String(i),children:[{id:"child-"+i}]}));
   const grid = traceLayout(nodes,{"2":true});

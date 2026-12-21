@@ -73,7 +73,7 @@ try {
             lanes:[{id:"stage",title:"Staged rollout"}],edges:[{id:"bp-e1",fromNodeId:"bp-router",toNodeId:"bp-seq",label:"Routes",status:"staged"}],notes:[]});
         }
         return reply({businessId:test.mode==="wrong"?"wrong":id,mapKey:"primary",title:primaryTitle,
-          revision:4,availableMaps,
+          revision:4,availableMaps,updatedAt:"2026-04-01T12:00:00Z",
           nodes:[{id:"sales",name:id+" sales",title:id+" sales",laneId:"sales",status:"live",externalId:"WF-SHARED-1",children:[],attributes:{"Path / Orders":1}},
             {id:"ship",title:"Dispatch",laneId:"sales",status:"attention",attributes:{"Path / Orders":2,Owner:"Logistics",Decision:"Check dispatch"}}],
           lanes:[{id:"sales",title:"Operations"}],edges:[{id:"handoff",fromNodeId:"sales",toNodeId:"ship",label:"Order accepted",status:"planned"}],notes:[]});
@@ -93,7 +93,13 @@ try {
   await expect("Black 4 Core required");
   await page.evaluate(()=>test.restart());
   await expect("Alpine private map");
+  await page.setViewportSize({width:920,height:740});
+  await page.waitForFunction(()=>document.querySelector(".mm-world")?.style.transform.includes("scale(1)"));
+  await page.getByText(/Saved .*Select → for a handoff/).waitFor();
+  assert.equal(await button("Inspect handoff to Dispatch").innerText(),"?");
   await button("Inspect handoff to Dispatch").click();
+  assert.equal(await button("Inspect handoff to Dispatch").getAttribute("aria-pressed"),"true");
+  await page.setViewportSize({width:1440,height:900});
   await expect("Logistics");
   await page.getByRole("tab",{name:/Decisions/}).click();
   await expect("Check dispatch");
@@ -117,6 +123,8 @@ try {
   assert.equal(await page.evaluate(()=>test.writes[0].expectedRevision),4);
   await page.evaluate(()=>test.recheck("view"));
   await button("Sync connections").waitFor({state:"detached"});
+  await expect("View only");
+  await absent("Data health");
   await expect("Birch private map");
   await button("Notes (0)").click();
   assert.equal(await page.locator("textarea").count(),0);
@@ -141,6 +149,16 @@ try {
   await expect("Black 4 Core required");
   await absent("Alpine");
   await page.evaluate(()=>test.restart());
+  await expect("Alpine private map");
+  // A slow new view must not retain actions or data for the previous map.
+  await page.evaluate(()=>{test.release=null;test.mode="slow"});
+  await page.getByLabel("Map view").selectOption("blueprint");
+  await page.waitForFunction(()=>!!test.release);
+  await absent("Alpine sales");
+  await absent("Sync connections");
+  await page.evaluate(()=>{test.mode="ok";test.release()});
+  await expect("Alpine v2 blueprint");
+  await page.getByLabel("Map view").selectOption("primary");
   await expect("Alpine private map");
   // Multi-view switching & Side-by-side compare
   await page.getByLabel("Map view").selectOption("blueprint");

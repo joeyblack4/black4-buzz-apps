@@ -10,6 +10,12 @@ Optional Black 4 plugins for [Buzz](https://github.com/block/buzz-app), sharing 
 
 Open **Business Map** from the Buzz desktop sidebar after selecting your business in Black 4 Core. The plugin keeps the original Money Map ID so existing installations can update in place. Installing it does not grant access. An administrator must grant View or Edit for each person and business. Older Core versions call this permission **Money Map**.
 
+### Reading a path
+
+Use the path menu to follow the steps. Select an arrow to see a handoff or a question mark to inspect a gap. Scroll to move down the path, select a step to center it, or click the zoom percentage to fit the entire path. The saved date shows when someone updated the map. Check the evidence on a step for the date of the underlying observation.
+
+View access covers all accessible maps and notes for that business, including staged views. Review those before granting access.
+
 ## Shared Architecture
 
 - **Auth, Business Scope & MCP (`packages/black4-app-kit/bridge.js`):** Attaches to `ai.black4` Core's `black4App` service (`ctx.reflect.get("black4App")`). Requires bridge v2. Select the business in Core. Changing the active workspace resets the canvas, selection and drafts. The map checks the active grant on open, focus and every 30 seconds while visible. A failed check closes the map. New grants can require reconnecting Core. A compatible Core release must reach the device before this version of the plugin can display data.

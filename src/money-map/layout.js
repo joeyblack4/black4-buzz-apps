@@ -188,9 +188,9 @@ export function computeLayout(lanes, nodes, expandedMap = {}) {
 
 // Lay a single trace out in reading order, wrapping down at the end of each
 // row. Keep the full swimlanes for branches and the integration inventory.
-export function traceLayout(nodes, expanded) {
+export function traceLayout(nodes, expanded, columns = 3) {
   const layout = computeLayout([], nodes, expanded);
-  const cols = Math.min(3, Math.max(1, nodes.length));
+  const cols = Math.max(1, Math.min(columns, nodes.length));
   let y = 18;
   for (let i=0; i<nodes.length; i+=cols) {
     const row = i / cols;
