@@ -381,3 +381,98 @@ export function mapDecisions(graph) {
   }
   return [...groups.values()].sort((a,b) => a.priority - b.priority);
 }
+
+/** Build a deduplicated, ordered list of available map views for a business (`primary` first). */
+export function listAvailableMaps(graph) {
+  const byKey = new Map();
+  for (const item of Array.isArray(graph?.availableMaps) ? graph.availableMaps : []) {
+    const key = typeof item?.mapKey === "string" ? item.mapKey.trim() : "";
+    if (!key) continue;
+    byKey.set(key, {
+      mapKey: key,
+      title: String(item.title || key),
+      revision: item.revision ?? null,
+      updatedAt: item.updatedAt || null,
+    });
+  }
+  const activeKey = typeof graph?.mapKey === "string" ? graph.mapKey.trim() : "";
+  if (activeKey) {
+    const prev = byKey.get(activeKey);
+    byKey.set(activeKey, {
+      mapKey: activeKey,
+      title: String(graph.title || prev?.title || activeKey),
+      revision: graph.revision ?? prev?.revision ?? null,
+      updatedAt: graph.updatedAt || prev?.updatedAt || null,
+    });
+  }
+  const list = [...byKey.values()];
+  list.sort((a, b) => {
+    if (a.mapKey === "primary" && b.mapKey !== "primary") return -1;
+    if (b.mapKey === "primary" && a.mapKey !== "primary") return 1;
+    return 0;
+  });
+  return list;
+}
+
+/** Pick the best right-side mapKey for side-by-side compare mode. */
+export function pickCompareMapKey(maps, leftMapKey, preferredRightKey = null) {
+  const list = Array.isArray(maps) ? maps : [];
+  if (list.length < 2) return null;
+  if (
+    preferredRightKey &&
+    preferredRightKey !== leftMapKey &&
+    list.some((m) => m.mapKey === preferredRightKey)
+  ) {
+    return preferredRightKey;
+  }
+  const other = list.find((m) => m.mapKey !== leftMapKey);
+  return other ? other.mapKey : null;
+}
+
+const CROSS_REF_KEY_RE = /^(replaces|replaced by|counterpart|maps to|replaces id|replaced by id)$/i;
+
+function collectNodeKeys(node) {
+  const ids = new Set();
+  const extIds = new Set();
+  const connIds = new Set();
+  const refs = new Set();
+  if (!node) return { ids, extIds, connIds, refs };
+  if (typeof node.id === "string" && node.id.trim()) ids.add(node.id.trim().toLowerCase());
+  if (typeof node.externalId === "string" && node.externalId.trim()) extIds.add(node.externalId.trim().toLowerCase());
+  if (typeof node.connectionId === "string" && node.connectionId.trim()) connIds.add(node.connectionId.trim().toLowerCase());
+  for (const c of Array.isArray(node.children) ? node.children : []) {
+    if (typeof c?.externalId === "string" && c.externalId.trim()) {
+      extIds.add(c.externalId.trim().toLowerCase());
+    }
+  }
+  for (const [k, v] of Object.entries(node.attributes || {})) {
+    if (!CROSS_REF_KEY_RE.test(k) || v === null || v === undefined) continue;
+    for (const token of String(v).split(/[,;|\s]+/)) {
+      const clean = token.trim().toLowerCase();
+      if (clean.length >= 2) refs.add(clean);
+    }
+  }
+  return { ids, extIds, connIds, refs };
+}
+
+/** Find node IDs in `targetGraph` that correspond to `sourceNode` by ID, connectionId, externalId, or explicit cross-ref attribute. */
+export function findRelatedNodeIds(sourceNode, targetGraph) {
+  const matched = new Set();
+  if (!sourceNode || !Array.isArray(targetGraph?.nodes)) return matched;
+  const src = collectNodeKeys(sourceNode);
+  const srcAll = new Set([...src.ids, ...src.extIds]);
+
+  for (const cand of targetGraph.nodes) {
+    if (!cand?.id) continue;
+    const dst = collectNodeKeys(cand);
+    const dstAll = new Set([...dst.ids, ...dst.extIds]);
+    let hit = false;
+    for (const id of src.ids) if (dst.ids.has(id)) { hit = true; break; }
+    if (!hit) for (const cid of src.connIds) if (dst.connIds.has(cid)) { hit = true; break; }
+    if (!hit) for (const eid of src.extIds) if (dst.extIds.has(eid)) { hit = true; break; }
+    if (!hit) for (const r of src.refs) if (dstAll.has(r)) { hit = true; break; }
+    if (!hit) for (const r of dst.refs) if (srcAll.has(r)) { hit = true; break; }
+    if (hit) matched.add(cand.id);
+  }
+  return matched;
+}

@@ -82,6 +82,702 @@ export function apply(ctx) {
   }
 
   // -------------------------------------------------------------------------
+  // Reusable Interactive Map Canvas Surface (used for Single & Compare panes)
+  // -------------------------------------------------------------------------
+  function MapCanvasSurface({
+    graph,
+    loading,
+    route,
+    mode,
+    toolFilter,
+    search,
+    selected,
+    selectedEdgeId,
+    userFocused,
+    expanded,
+    relatedIds,
+    compactHud = false,
+    fitTrigger,
+    controllerRef,
+    onScalePercentChange,
+    onSelectNode,
+    onSelectEdge,
+    onToggleExpand,
+    onClearFocus,
+    onClearScope,
+  }) {
+    const [hoveredNodeId, setHoveredNodeId] = useState(null);
+    const viewportRef = useRef(null);
+    const [cam, setCam] = useState({ x: 24, y: 20, scale: 0.78 });
+    const [panning, setPanning] = useState(false);
+    const panOriginRef = useRef(null);
+    const fitKeyRef = useRef(null);
+    const lastPctRef = useRef(78);
+
+    useEffect(() => {
+      const pct = Math.round(cam.scale * 100);
+      if (pct !== lastPctRef.current) {
+        lastPctRef.current = pct;
+        onScalePercentChange?.(pct);
+      }
+    }, [cam.scale, onScalePercentChange]);
+
+    const visibleNodes = useMemo(
+      () => filterNodes(route?.steps || graph?.nodes, { mode: "all", toolFilter, search }),
+      [graph?.nodes, route, toolFilter, search]
+    );
+
+    const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
+
+    const visibleEdges = useMemo(
+      () => filterEdges(graph?.edges, visibleNodeIds, "all"),
+      [graph?.edges, visibleNodeIds]
+    );
+
+    const spotlightIds = useMemo(
+      () => spotlightNodeIds(visibleNodes, mode),
+      [visibleNodes, mode]
+    );
+
+    const layout = useMemo(
+      () =>
+        route
+          ? traceLayout(visibleNodes, expanded)
+          : computeLayout(
+              graph?.lanes?.filter((l) => visibleNodes.some((n) => n.laneId === l.id)),
+              visibleNodes,
+              expanded
+            ),
+      [graph?.lanes, visibleNodes, expanded, route]
+    );
+
+    const fitToView = useCallback(() => {
+      const el = viewportRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 100 || rect.height < 100) return;
+      const pad = compactHud ? 24 : 36;
+      const sx = (rect.width - pad * 2) / Math.max(layout.worldW, 600);
+      const sy = (rect.height - pad * 2) / Math.max(layout.worldH, 400);
+      const minScale = compactHud ? 0.2 : 0.42;
+      const scale = Math.max(minScale, Math.min(0.95, Math.min(sx, sy)));
+      const x = Math.max(12, (rect.width - layout.worldW * scale) / 2);
+      const y = Math.max(12, (rect.height - layout.worldH * scale) / 2);
+      setCam({ x, y, scale });
+    }, [layout.worldW, layout.worldH, compactHud]);
+
+    useEffect(() => {
+      if (fitTrigger && fitKeyRef.current !== fitTrigger && viewportRef.current) {
+        fitKeyRef.current = fitTrigger;
+        const id = requestAnimationFrame(() => fitToView());
+        return () => cancelAnimationFrame(id);
+      }
+    }, [fitTrigger, fitToView]);
+
+    const ensureNodeVisible = useCallback(
+      (nodeId) => {
+        const box = layout.positions.get(nodeId);
+        const el = viewportRef.current;
+        if (!box || !el) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 100 || rect.height < 100) return;
+        setCam((prev) => {
+          const left = prev.x + box.x * prev.scale;
+          const right = prev.x + (box.x + box.w) * prev.scale;
+          const top = prev.y + box.y * prev.scale;
+          const bottom = prev.y + (box.y + Math.min(box.h, 240)) * prev.scale;
+          const pad = 20;
+          let nx = prev.x;
+          let ny = prev.y;
+          if (right > rect.width - pad) nx -= right - (rect.width - pad);
+          if (left + (nx - prev.x) < pad) nx += pad - (left + (nx - prev.x));
+          if (bottom > rect.height - pad) ny -= bottom - (rect.height - pad);
+          if (top + (ny - prev.y) < pad) ny += pad - (top + (ny - prev.y));
+          if (nx === prev.x && ny === prev.y) return prev;
+          return { ...prev, x: nx, y: ny };
+        });
+      },
+      [layout.positions]
+    );
+
+    const focusNode = useCallback(
+      (nodeId, childId = null) => {
+        const box = layout.positions.get(nodeId);
+        if (!box) onClearScope?.();
+        onSelectNode(nodeId, childId);
+        const el = viewportRef.current;
+        if (box && el) {
+          const rect = el.getBoundingClientRect();
+          const targetScale = Math.max(cam.scale, compactHud ? 0.72 : 0.86);
+          const cx = box.x + box.w / 2;
+          const cy = box.y + Math.min(box.h, 240) / 2;
+          setCam({
+            scale: targetScale,
+            x: rect.width / 2 - cx * targetScale,
+            y: rect.height / 2 - cy * targetScale,
+          });
+        }
+      },
+      [layout.positions, cam.scale, compactHud, onClearScope, onSelectNode]
+    );
+
+    const focusEdge = useCallback(
+      (edgeId) => {
+        const edge = (graph?.edges || []).find((e) => e.id === edgeId);
+        onSelectEdge(edgeId);
+        if (!edge) return;
+        const fromBox = layout.positions.get(edgeFrom(edge));
+        const toBox = layout.positions.get(edgeTo(edge));
+        const el = viewportRef.current;
+        if (fromBox && toBox && el) {
+          const rect = el.getBoundingClientRect();
+          const targetScale = Math.max(cam.scale, compactHud ? 0.68 : 0.82);
+          const cx = (fromBox.x + fromBox.w / 2 + toBox.x + toBox.w / 2) / 2;
+          const cy = (fromBox.y + toBox.y) / 2 + 64;
+          setCam({
+            scale: targetScale,
+            x: rect.width / 2 - cx * targetScale,
+            y: rect.height / 2 - cy * targetScale,
+          });
+        }
+      },
+      [graph?.edges, layout.positions, cam.scale, compactHud, onSelectEdge]
+    );
+
+    const zoomBy = useCallback(
+      (factor) => {
+        const el = viewportRef.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const mx = rect.width / 2;
+        const my = rect.height / 2;
+        setCam((prev) => {
+          const nextScale = Math.max(0.25, Math.min(1.8, prev.scale * factor));
+          const ratio = nextScale / prev.scale;
+          return {
+            scale: nextScale,
+            x: mx - (mx - prev.x) * ratio,
+            y: my - (my - prev.y) * ratio,
+          };
+        });
+      },
+      []
+    );
+
+    if (controllerRef) {
+      controllerRef.current = { fitToView, zoomBy, focusNode, focusEdge, visibleNodes };
+    }
+
+    const activeFocusId = hoveredNodeId || (userFocused ? selected?.nodeId : null) || null;
+    const connectedIds = useMemo(
+      () => collectLineage(activeFocusId, visibleNodes, visibleEdges, userFocused ? selected : null, expanded),
+      [activeFocusId, visibleNodes, visibleEdges, userFocused, selected, expanded]
+    );
+
+    const onPointerDownCanvas = (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest(".mm-node, .mm-edge-pill, .mm-hud-bottom")) return;
+      setPanning(true);
+      panOriginRef.current = { sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y, moved: false };
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    };
+
+    const onPointerMoveCanvas = (e) => {
+      if (!panning || !panOriginRef.current) return;
+      const dx = e.clientX - panOriginRef.current.sx;
+      const dy = e.clientY - panOriginRef.current.sy;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) panOriginRef.current.moved = true;
+      setCam((prev) => ({ ...prev, x: panOriginRef.current.cx + dx, y: panOriginRef.current.cy + dy }));
+    };
+
+    const onPointerUpCanvas = () => {
+      const wasClick = panning && panOriginRef.current && !panOriginRef.current.moved;
+      setPanning(false);
+      panOriginRef.current = null;
+      if (wasClick) onClearFocus?.();
+    };
+
+    const onWheelCanvas = (e) => {
+      e.preventDefault();
+      const el = viewportRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (e.ctrlKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const factor = e.deltaY < 0 ? 1.09 : 0.92;
+        setCam((prev) => {
+          const nextScale = Math.max(0.25, Math.min(1.8, prev.scale * factor));
+          const ratio = nextScale / prev.scale;
+          return {
+            scale: nextScale,
+            x: mx - (mx - prev.x) * ratio,
+            y: my - (my - prev.y) * ratio,
+          };
+        });
+      } else {
+        setCam((prev) => ({ ...prev, x: prev.x - e.deltaX, y: prev.y - e.deltaY }));
+      }
+    };
+
+    const childWireElements = [];
+    for (const node of visibleNodes) {
+      if (!expanded[node.id] || !node.children?.length) continue;
+      for (const child of node.children) {
+        if (!Array.isArray(child.targetNodeIds)) continue;
+        const port = layout.childPorts.get(child.id);
+        if (!port) continue;
+        for (const tid of child.targetNodeIds) {
+          const targetBox = layout.positions.get(tid);
+          if (!targetBox) continue;
+          const isActive =
+            selected?.childId === child.id ||
+            (selected?.nodeId === node.id && !selected?.childId) ||
+            hoveredNodeId === node.id ||
+            hoveredNodeId === tid;
+          const st = normalizeStatus(child.status);
+          const stroke = (STATUS_META[st] || STATUS_META.staged).dot;
+          childWireElements.push(
+            h("path", {
+              key: `cw-${child.id}-${tid}`,
+              d: bezierPath(port.xOut, port.y, targetBox.x, targetBox.y + 42),
+              fill: "none",
+              stroke,
+              strokeWidth: isActive ? 2 : 1.15,
+              strokeOpacity: isActive ? 0.92 : connectedIds ? 0.08 : 0.34,
+              strokeDasharray: st === "live" ? undefined : "5 4",
+              className: isActive && st !== "live" ? "mm-edge-flow" : undefined,
+            })
+          );
+        }
+      }
+    }
+
+    const edgePathElements = [];
+    const edgePillElements = [];
+    for (const edge of visibleEdges) {
+      const fromId = edgeFrom(edge);
+      const toId = edgeTo(edge);
+      const fromBox = layout.positions.get(fromId);
+      const toBox = layout.positions.get(toId);
+      if (!fromBox || !toBox) continue;
+      const fromNode = visibleNodes.find((n) => n.id === fromId);
+      const toNode = visibleNodes.find((n) => n.id === toId);
+      const coveredByChild =
+        expanded[fromId] &&
+        (fromNode?.children || []).some((c) => (c.targetNodeIds || []).includes(toId));
+      if (coveredByChild) continue;
+
+      if (route && toBox.step !== fromBox.step + 1) continue;
+      const geo = route ? traceEdge(fromBox, toBox) : routeEdgeGeometry(fromBox, toBox);
+      const st = normalizeStatus(edge.status);
+      const isFrontierEdge = edge.kind === "gap" || st === "planned" || isFrontierNode(toNode);
+      const isSelectedEdge = selectedEdgeId === edge.id;
+      const isActive =
+        isSelectedEdge ||
+        Boolean(activeFocusId && (fromId === activeFocusId || toId === activeFocusId));
+      const spotlightHit =
+        !spotlightIds ||
+        (mode === "attention" ? isDebtStatus(edge.status) : false) ||
+        (mode === "planned" ? isFrontierEdge : false) ||
+        (spotlightIds.has(fromId) && spotlightIds.has(toId));
+      const dimmed =
+        Boolean(activeFocusId && !isActive && !isSelectedEdge) ||
+        Boolean(spotlightIds && !spotlightHit && !isSelectedEdge);
+      const stroke = isFrontierEdge ? STATUS_META.planned.dot : (STATUS_META[st] || STATUS_META.live).dot;
+
+      edgePathElements.push(
+        h(
+          "g",
+          {
+            key: edge.id,
+            className: "mm-edge-pill",
+            onClick: (ev) => {
+              ev.stopPropagation();
+              onSelectEdge(edge.id);
+            },
+          },
+          h("path", {
+            d: geo.d,
+            fill: "none",
+            stroke: "transparent",
+            strokeWidth: 14,
+          }),
+          h("path", {
+            d: geo.d,
+            fill: "none",
+            stroke,
+            strokeWidth: isSelectedEdge ? 3 : isActive ? 2.4 : st === "risk" ? 2.1 : 1.6,
+            strokeOpacity: dimmed ? 0.12 : isSelectedEdge ? 1 : isActive ? 0.95 : 0.62,
+            strokeDasharray:
+              isFrontierEdge || st === "staged" || st === "planned" || st === "attention" ? "6 4" : undefined,
+            className: isActive ? "mm-edge-flow" : undefined,
+          }),
+          h("circle", {
+            cx: geo.endX - 2,
+            cy: geo.endY,
+            r: isActive ? 3.6 : 2.6,
+            fill: stroke,
+            fillOpacity: dimmed ? 0.14 : isActive ? 1 : 0.72,
+          })
+        )
+      );
+
+      const showPill = Boolean(
+        edge.label && (isActive || isSelectedEdge || isDebtStatus(edge.status) || isFrontierEdge || cam.scale >= 0.72)
+      );
+      if (showPill || route) {
+        const pillText = route
+          ? isFrontierEdge
+            ? "?"
+            : geo.arrow
+          : edge.label.length > 26
+          ? `${edge.label.slice(0, 25)}…`
+          : edge.label;
+        const pillW = route ? 25 : Math.min(184, Math.max(54, pillText.length * 6.2 + 18));
+        edgePillElements.push(
+          h(
+            "g",
+            {
+              key: `pill-${edge.id}`,
+              className: "mm-edge-pill",
+              transform: `translate(${geo.labelX}, ${geo.labelY})`,
+              opacity: dimmed ? 0.12 : 1,
+              onClick: (ev) => {
+                ev.stopPropagation();
+                onSelectEdge(edge.id);
+              },
+            },
+            h("rect", {
+              x: -pillW / 2,
+              y: -10,
+              width: pillW,
+              height: 20,
+              rx: 10,
+              fill: "var(--surface-panel, #ffffff)",
+              stroke: isSelectedEdge ? "var(--accent-9, #5f55fa)" : stroke,
+              strokeOpacity: isSelectedEdge ? 1 : 0.55,
+              strokeWidth: isSelectedEdge ? 1.8 : 1,
+              strokeDasharray: isFrontierEdge ? "3 2" : undefined,
+            }),
+            h(
+              "text",
+              {
+                x: 0,
+                y: 3.5,
+                textAnchor: "middle",
+                fontSize: route ? 14 : 10,
+                fontWeight: st === "risk" ? 600 : 500,
+                fill: st === "risk" ? "var(--text-danger, #dc2626)" : "var(--text-standard, #18181b)",
+              },
+              pillText
+            )
+          )
+        );
+      }
+    }
+
+    const dotSize = Math.max(12, Math.round(22 * cam.scale));
+
+    return h(
+      "div",
+      {
+        ref: viewportRef,
+        className: "mm-canvas-viewport",
+        "data-tracing": Boolean(route),
+        "data-panning": panning,
+        onPointerDown: onPointerDownCanvas,
+        onPointerMove: onPointerMoveCanvas,
+        onPointerUp: onPointerUpCanvas,
+        onPointerCancel: onPointerUpCanvas,
+        onWheel: onWheelCanvas,
+        onDoubleClick: (e) => {
+          if (!e.target.closest(".mm-node, .mm-hud-bottom")) fitToView();
+        },
+        style: {
+          backgroundImage: `radial-gradient(var(--texture-dots-color, rgba(128,128,128,0.22)) 1.15px, transparent 1.15px)`,
+          backgroundSize: `${dotSize}px ${dotSize}px`,
+          backgroundPosition: `${cam.x % dotSize}px ${cam.y % dotSize}px`,
+        },
+      },
+      loading && !graph
+        ? h("div", { className: "mm-pane-loading" }, "Loading map view…")
+        : null,
+      h(
+        "div",
+        {
+          className: "mm-world",
+          style: {
+            width: layout.worldW,
+            height: layout.worldH,
+            transform: `translate3d(${cam.x}px, ${cam.y}px, 0) scale(${cam.scale})`,
+          },
+        },
+        layout.stageBoxes.map(({ lane, x, y, w, h: sh }) =>
+          h(
+            "div",
+            {
+              key: lane.id,
+              className: "mm-stage-col",
+              style: { left: x, top: y, width: w, height: sh },
+            },
+            h(
+              "div",
+              { className: "mm-stage-header" },
+              h("span", { className: "mm-stage-title" }, lane.title),
+              lane.subtitle ? h("span", { className: "mm-stage-sub" }, lane.subtitle) : null
+            )
+          )
+        ),
+
+        h(
+          "svg",
+          {
+            width: layout.worldW,
+            height: layout.worldH,
+            style: { position: "absolute", top: 0, left: 0, pointerEvents: "none", overflow: "visible", zIndex: 2 },
+          },
+          edgePathElements,
+          childWireElements
+        ),
+
+        h(
+          "svg",
+          {
+            width: layout.worldW,
+            height: layout.worldH,
+            style: { position: "absolute", top: 0, left: 0, pointerEvents: "none", overflow: "visible", zIndex: 7 },
+          },
+          edgePillElements
+        ),
+
+        visibleNodes.map((node) => {
+          const box = layout.positions.get(node.id);
+          if (!box) return null;
+          const isSelected = selected?.nodeId === node.id && !selected?.childId;
+          const isRelated = Boolean(!isSelected && relatedIds?.has(node.id));
+          const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+          const isExpanded = Boolean(expanded[node.id]);
+          const isFrontier = isFrontierNode(node);
+          const isDimmed =
+            !isRelated &&
+            (Boolean(connectedIds && !connectedIds.has(node.id)) ||
+              Boolean(spotlightIds && !spotlightIds.has(node.id)));
+          const noteCount = notesForTarget(graph?.notes, node.id).length;
+          const st = normalizeStatus(node.status);
+          const t = resolveToolSpec(node.tool);
+          const topMetrics = Array.isArray(node.metrics) ? node.metrics.slice(0, 2) : [];
+
+          return h(
+            "div",
+            {
+              key: node.id,
+              className: "mm-node",
+              "data-selected": isSelected,
+              "data-related": isRelated,
+              "data-dimmed": isDimmed,
+              "data-planned": st === "planned",
+              "data-frontier": isFrontier,
+              "data-risk": st === "risk",
+              "data-attention": st === "attention",
+              style: {
+                left: box.x,
+                top: box.y,
+                width: box.w,
+                zIndex: isSelected ? 9 : isRelated ? 7 : 4,
+              },
+              onMouseEnter: () => setHoveredNodeId(node.id),
+              onMouseLeave: () => setHoveredNodeId((curr) => (curr === node.id ? null : curr)),
+              onClick: (e) => {
+                e.stopPropagation();
+                onSelectNode(node.id, null);
+                if (compactHud) requestAnimationFrame(() => ensureNodeVisible(node.id));
+                if (hasChildren && (node.kind === "website" || node.kind === "form") && !expanded[node.id]) {
+                  onToggleExpand(node.id, true);
+                }
+              },
+            },
+            h(
+              "div",
+              { className: "mm-node-body" },
+              h(
+                "div",
+                { className: "mm-node-head" },
+                h(
+                  "div",
+                  { className: "mm-node-tool" },
+                  route && h("strong", { className: "mm-step-number" }, String(box.step).padStart(2, "0")),
+                  h(ToolBadge, { toolId: node.tool }),
+                  h(
+                    "span",
+                    { className: "mm-node-tool-label" },
+                    isFrontier ? "WE CAN’T SEE THIS YET" : node.toolLabel || t.name
+                  )
+                ),
+                isRelated
+                  ? h("span", { className: "mm-related-pill" }, "Related")
+                  : isFrontier
+                  ? h("span", { className: "mm-mono-chip", style: { fontSize: 9.5 } }, "NOT LINKED")
+                  : h(StatusPill, { status: node.status, compact: true })
+              ),
+              h("div", { className: "mm-node-title" }, node.title),
+              h("div", { className: "mm-node-sub" }, node.subtitle),
+              topMetrics.length > 0
+                ? h(
+                    "div",
+                    { className: "mm-node-metrics" },
+                    topMetrics.map((m) =>
+                      h(
+                        "span",
+                        { key: m.label, className: "mm-metric-chip", title: `${m.label}: ${m.value}` },
+                        m.value
+                      )
+                    )
+                  )
+                : null,
+              h(
+                "div",
+                { className: "mm-node-meta" },
+                node.externalId
+                  ? h("span", { className: "mm-mono-chip", title: node.externalId }, node.externalId)
+                  : node.attributes?.Owner
+                  ? h("span", { className: "mm-mono-chip" }, node.attributes.Owner)
+                  : node.connectionId
+                  ? h("span", { className: "mm-mono-chip", title: node.connectionId }, node.connectionHealth || "Unknown")
+                  : h("span"),
+                noteCount > 0 ? h("span", { className: "mm-note-badge" }, `${noteCount} note${noteCount > 1 ? "s" : ""}`) : null
+              )
+            ),
+            hasChildren &&
+              h(
+                "div",
+                {
+                  className: "mm-expand-bar",
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    onToggleExpand(node.id);
+                    onSelectNode(node.id, null);
+                  },
+                },
+                h("span", null, `${node.children.length} ${node.expandableLabel || "items"}`),
+                h(
+                  "span",
+                  { style: { display: "inline-flex", alignItems: "center", gap: 4 } },
+                  isExpanded ? "Collapse" : "Expand",
+                  h(SvgIcon, {
+                    paths: isExpanded ? "M6 15l6-6l6 6" : "M6 9l6 6l6-6",
+                    size: 13,
+                  })
+                )
+              ),
+            hasChildren &&
+              isExpanded &&
+              h(
+                "div",
+                { className: "mm-children-list" },
+                node.children.map((child) => {
+                  const childSel = selected?.nodeId === node.id && selected?.childId === child.id;
+                  const cs = STATUS_META[normalizeStatus(child.status)] || STATUS_META.staged;
+                  return h(
+                    "div",
+                    {
+                      key: child.id,
+                      className: "mm-child-row",
+                      "data-selected": childSel,
+                      style: { height: CHILD_ROW_H, boxSizing: "border-box" },
+                      onClick: (e) => {
+                        e.stopPropagation();
+                        onSelectNode(node.id, child.id);
+                      },
+                    },
+                    h(ToolBadge, { toolId: child.tool || node.tool, small: true }),
+                    h(
+                      "div",
+                      { className: "mm-child-copy" },
+                      h("div", { className: "mm-child-title" }, child.title),
+                      h("div", { className: "mm-child-meta" }, child.meta || child.externalId || "")
+                    ),
+                    h("span", {
+                      className: "mm-status-dot",
+                      title: cs.label,
+                      style: { background: cs.dot, width: 7, height: 7 },
+                    })
+                  );
+                })
+              )
+          );
+        })
+      ),
+
+      // Bottom-left Interactive Minimap + Legend
+      !route &&
+        h(
+          "div",
+          { className: "mm-hud-bottom" },
+          h(
+            "div",
+            {
+              className: "mm-minimap",
+              style: compactHud ? { width: 120, height: 72 } : undefined,
+              title: "Click anywhere to jump camera",
+              onClick: (e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const rx = (e.clientX - rect.left) / rect.width;
+                const ry = (e.clientY - rect.top) / rect.height;
+                const vp = viewportRef.current?.getBoundingClientRect();
+                if (!vp) return;
+                setCam((prev) => ({
+                  ...prev,
+                  x: vp.width / 2 - rx * layout.worldW * prev.scale,
+                  y: vp.height / 2 - ry * layout.worldH * prev.scale,
+                }));
+              },
+            },
+            h(
+              "svg",
+              {
+                width: "100%",
+                height: "100%",
+                viewBox: `0 0 ${layout.worldW} ${layout.worldH}`,
+                preserveAspectRatio: "xMidYMid meet",
+              },
+              visibleNodes.map((n) => {
+                const b = layout.positions.get(n.id);
+                if (!b) return null;
+                const m = STATUS_META[normalizeStatus(n.status)] || STATUS_META.live;
+                const active = selected?.nodeId === n.id || relatedIds?.has(n.id);
+                return h("rect", {
+                  key: n.id,
+                  x: b.x,
+                  y: b.y,
+                  width: b.w,
+                  height: b.h,
+                  rx: 18,
+                  fill: active ? "var(--accent-9, #5f55fa)" : m.dot,
+                  fillOpacity: active ? 0.9 : 0.45,
+                });
+              })
+            )
+          ),
+          !compactHud &&
+            h(
+              "div",
+              { className: "mm-hud-card" },
+              ["live", "staged", "attention", "risk", "planned"].map((st) => {
+                const m = STATUS_META[st];
+                return h(
+                  "span",
+                  { key: st, style: { display: "inline-flex", alignItems: "center", gap: 5 } },
+                  h("span", { className: "mm-status-dot", style: { background: m.dot } }),
+                  h("span", null, m.label.split(" · ")[0])
+                );
+              })
+            )
+        )
+    );
+  }
+
+  // -------------------------------------------------------------------------
   // Main Money Map Workspace Component
   // -------------------------------------------------------------------------
   function MoneyMapPage() {
@@ -149,10 +845,21 @@ export function apply(ctx) {
   }
 
   function message(title, text, retry) {
-    return h("div", { className: "mm-root" },
-      h("div", { className: "mm-state-shell" }, h("div", { className: "mm-state-card" },
-        h("div", { className: "mm-title" }, title), h("p", null, text),
-        retry && h("button", { type: "button", className: "mm-btn", onClick: retry }, "Retry"))));
+    return h(
+      "div",
+      { className: "mm-root" },
+      h(
+        "div",
+        { className: "mm-state-shell" },
+        h(
+          "div",
+          { className: "mm-state-card" },
+          h("div", { className: "mm-title" }, title),
+          h("p", null, text),
+          retry && h("button", { type: "button", className: "mm-btn", onClick: retry }, "Retry")
+        )
+      )
+    );
   }
 
   function GrantedVisit({ bridge }) {
@@ -198,20 +905,31 @@ export function apply(ctx) {
       };
     }, [attempt, bridge, deny]);
     if (access === "checking") return message("Checking map access…", "");
-    if (!access) return message("Map unavailable", "Check access in Black 4 Core and try again.", () => {
-      blocked.current = false;
-      setAccess("checking");
-      retry(value => value + 1);
-    });
+    if (!access) {
+      return message("Map unavailable", "Check access in Black 4 Core and try again.", () => {
+        blocked.current = false;
+        setAccess("checking");
+        retry((value) => value + 1);
+      });
+    }
     return h(MapCanvas, { key: access, bridge, canEdit: access === "edit", deny });
   }
 
   function MapCanvas({ bridge, canEdit, deny }) {
     const businessId = bridge.activeBusinessId;
     const businessName = bridge.activeBusinessName;
-    const mapKey = "primary";
+
+    // Multi-map & Side-by-Side Compare state
+    const [mapKey, setMapKey] = useState("primary");
+    const [compareMode, setCompareMode] = useState(false);
+    const [compareMapKey, setCompareMapKey] = useState(null);
+    const [activeSide, setActiveSide] = useState("left");
+    const [knownMaps, setKnownMaps] = useState([]);
+
     const [graph, setGraph] = useState(null);
+    const [compareGraph, setCompareGraph] = useState(null);
     const [loading, setLoading] = useState(false);
+    const [compareLoading, setCompareLoading] = useState(false);
     const [syncing, setSyncing] = useState(false);
     const [savingNote, setSavingNote] = useState(false);
     const [notice, setNotice] = useState(null);
@@ -224,22 +942,38 @@ export function apply(ctx) {
     const [selectedEdgeId, setSelectedEdgeId] = useState(null);
     const [debtQueueOpen, setDebtQueueOpen] = useState(false);
     const [userFocused, setUserFocused] = useState(false);
-    const [hoveredNodeId, setHoveredNodeId] = useState(null);
     const [inspectorTab, setInspectorTab] = useState("overview");
     const [draftNote, setDraftNote] = useState("");
     const [copiedId, setCopiedId] = useState(null);
     const [expanded, setExpanded] = useState({});
+    const [compareExpanded, setCompareExpanded] = useState({});
+    const [leftScalePct, setLeftScalePct] = useState(78);
+    const [rightScalePct, setRightScalePct] = useState(78);
 
-    const viewportRef = useRef(null);
-    const [cam, setCam] = useState({ x: 24, y: 20, scale: 0.78 });
-    const [panning, setPanning] = useState(false);
-    const panOriginRef = useRef(null);
-    const fitBusinessRef = useRef(null);
+    const leftControllerRef = useRef(null);
+    const rightControllerRef = useRef(null);
     const loadSeqRef = useRef(0);
+    const compareLoadSeqRef = useRef(0);
+
+    const mergeKnownMaps = useCallback((incomingGraph) => {
+      const next = listAvailableMaps(incomingGraph);
+      if (!next.length) return;
+      setKnownMaps((prev) => {
+        const byKey = new Map(prev.map((m) => [m.mapKey, m]));
+        for (const item of next) byKey.set(item.mapKey, item);
+        const merged = [...byKey.values()];
+        merged.sort((a, b) => {
+          if (a.mapKey === "primary" && b.mapKey !== "primary") return -1;
+          if (b.mapKey === "primary" && a.mapKey !== "primary") return 1;
+          return 0;
+        });
+        return merged;
+      });
+    }, []);
 
     const loadMap = useCallback(
       async (targetBusinessId = businessId, targetMapKey = mapKey, { preserveSelection = false } = {}) => {
-        if (appClient.getSnapshot() !== bridge || !targetBusinessId) return;
+        if (appClient.getSnapshot() !== bridge || !targetBusinessId || !targetMapKey) return;
         const seq = ++loadSeqRef.current;
         setLoading(true);
         try {
@@ -250,11 +984,12 @@ export function apply(ctx) {
           const data = response?.data ?? response;
           if (seq !== loadSeqRef.current) return;
           if (appClient.getSnapshot() !== bridge) return;
-          if (data?.businessId !== businessId || data?.mapKey !== mapKey || !Array.isArray(data.nodes)) {
+          if (data?.businessId !== businessId || data?.mapKey !== targetMapKey || !Array.isArray(data.nodes)) {
             deny();
             return;
           }
           setGraph(data);
+          mergeKnownMaps(data);
           if (!preserveSelection) {
             const initExp = {};
             for (const n of data.nodes || []) {
@@ -264,6 +999,7 @@ export function apply(ctx) {
             const start = mapRoutes(data)[0];
             setPath(start?.label || null);
             const first = start?.steps[0] || data.nodes[0];
+            setActiveSide("left");
             setSelected(first ? { nodeId: first.id, childId: null } : null);
             setSelectedEdgeId(null);
             setDebtQueueOpen(false);
@@ -272,233 +1008,222 @@ export function apply(ctx) {
             setMode("all");
             setSearch("");
             setInspectorTab("overview");
-            fitBusinessRef.current = null;
           }
-        } catch (err) {
+        } catch {
           deny();
         } finally {
           if (seq === loadSeqRef.current) setLoading(false);
         }
       },
-      [bridge, businessId, mapKey, deny]
+      [bridge, businessId, mapKey, deny, mergeKnownMaps]
+    );
+
+    const loadCompareMap = useCallback(
+      async (targetBusinessId = businessId, targetMapKey = compareMapKey, { preserveExpanded = false } = {}) => {
+        if (appClient.getSnapshot() !== bridge || !targetBusinessId || !targetMapKey) return;
+        const seq = ++compareLoadSeqRef.current;
+        setCompareLoading(true);
+        try {
+          const response = await appClient.call("get_money_map", {
+            businessId: targetBusinessId,
+            mapKey: targetMapKey,
+          });
+          const data = response?.data ?? response;
+          if (seq !== compareLoadSeqRef.current) return;
+          if (appClient.getSnapshot() !== bridge) return;
+          if (data?.businessId !== businessId || data?.mapKey !== targetMapKey || !Array.isArray(data.nodes)) {
+            deny();
+            return;
+          }
+          setCompareGraph(data);
+          mergeKnownMaps(data);
+          if (!preserveExpanded) {
+            const initExp = {};
+            for (const n of data.nodes || []) {
+              if (n.defaultExpanded) initExp[n.id] = true;
+            }
+            setCompareExpanded(initExp);
+          }
+        } catch {
+          deny();
+        } finally {
+          if (seq === compareLoadSeqRef.current) setCompareLoading(false);
+        }
+      },
+      [bridge, businessId, compareMapKey, deny, mergeKnownMaps]
     );
 
     useEffect(() => {
       void loadMap(businessId, mapKey);
-      return () => { ++loadSeqRef.current; };
+      return () => {
+        ++loadSeqRef.current;
+      };
     }, [businessId, mapKey, loadMap]);
 
-    useEffect(() => setDraftNote(""), [selected?.nodeId, selected?.childId]);
-    const routes = useMemo(() => mapRoutes(graph), [graph]);
-    const route = routes.find(r => r.label === path);
-    const clearScope = () => {
+    useEffect(() => {
+      if (!compareMode || !compareMapKey) {
+        ++compareLoadSeqRef.current;
+        setCompareGraph(null);
+        setCompareLoading(false);
+        return;
+      }
+      void loadCompareMap(businessId, compareMapKey);
+      return () => {
+        ++compareLoadSeqRef.current;
+      };
+    }, [compareMode, businessId, compareMapKey, loadCompareMap]);
+
+    const availableMaps = useMemo(() => {
+      const byKey = new Map(knownMaps.map((m) => [m.mapKey, m]));
+      for (const m of listAvailableMaps(graph)) byKey.set(m.mapKey, m);
+      for (const m of listAvailableMaps(compareGraph)) byKey.set(m.mapKey, m);
+      const list = [...byKey.values()];
+      list.sort((a, b) => {
+        if (a.mapKey === "primary" && b.mapKey !== "primary") return -1;
+        if (b.mapKey === "primary" && a.mapKey !== "primary") return 1;
+        return 0;
+      });
+      return list;
+    }, [knownMaps, graph, compareGraph]);
+
+    // Ensure compare mode closes gracefully if fewer than 2 maps remain
+    useEffect(() => {
+      if (compareMode && availableMaps.length < 2) {
+        setCompareMode(false);
+        setActiveSide("left");
+      }
+    }, [compareMode, availableMaps.length]);
+
+    const activeGraph = compareMode && activeSide === "right" ? compareGraph || graph : graph;
+    const otherGraph = compareMode ? (activeSide === "right" ? graph : compareGraph) : null;
+
+    useEffect(() => setDraftNote(""), [activeSide, activeGraph?.mapKey, selected?.nodeId, selected?.childId]);
+
+    const routes = useMemo(() => (compareMode ? [] : mapRoutes(graph)), [graph, compareMode]);
+    const route = compareMode ? null : routes.find((r) => r.label === path);
+
+    const clearScope = useCallback(() => {
       setPath(null);
       setSearch("");
       setToolFilter("all");
-    };
-    // Single-view canvas: keep the full business visible and spotlight by mode instead of hiding nodes.
-    // Tool filter and search still narrow the canvas when explicitly used.
-    const visibleNodes = useMemo(
-      () => filterNodes(route?.steps || graph?.nodes, { mode: "all", toolFilter, search }),
-      [graph?.nodes, route, toolFilter, search]
-    );
+    }, []);
 
-    const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
-
-    const visibleEdges = useMemo(
-      () => filterEdges(graph?.edges, visibleNodeIds, "all"),
-      [graph?.edges, visibleNodeIds]
-    );
-
-    const spotlightIds = useMemo(
-      () => spotlightNodeIds(visibleNodes, mode),
-      [visibleNodes, mode]
-    );
-
-    const debtItems = useMemo(() => mapDecisions(graph), [graph]);
-    const frontierSummary = useMemo(() => summarizeFrontiers(graph), [graph]);
-
-    const layout = useMemo(
-      () => route ? traceLayout(visibleNodes, expanded) : computeLayout(graph?.lanes?.filter(l => visibleNodes.some(n => n.laneId === l.id)), visibleNodes, expanded),
-      [graph?.lanes, visibleNodes, expanded, route]
-    );
-
-    const fitToView = useCallback(() => {
-      const el = viewportRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 100 || rect.height < 100) return;
-      const pad = 36;
-      const sx = (rect.width - pad * 2) / Math.max(layout.worldW, 600);
-      const sy = (rect.height - pad * 2) / Math.max(layout.worldH, 400);
-      const scale = Math.max(0.42, Math.min(0.95, Math.min(sx, sy)));
-      const x = Math.max(18, (rect.width - layout.worldW * scale) / 2);
-      const y = Math.max(14, (rect.height - layout.worldH * scale) / 2);
-      setCam({ x, y, scale });
-    }, [layout.worldW, layout.worldH]);
-
-    useEffect(() => {
-      const key = graph ? JSON.stringify([graph.businessId, graph.mapKey, path, search, toolFilter]) : null;
-      if (key && fitBusinessRef.current !== key && viewportRef.current) {
-        fitBusinessRef.current = key;
-        const id = requestAnimationFrame(() => fitToView());
-        return () => cancelAnimationFrame(id);
+    const handleSelectLeftMap = (nextKey) => {
+      if (!nextKey || nextKey === mapKey) return;
+      if (compareMode && nextKey === compareMapKey) {
+        setCompareMapKey(mapKey);
       }
-    }, [graph, fitToView, path, search, toolFilter]);
+      setMapKey(nextKey);
+      setActiveSide("left");
+      setSelected(null);
+      setSelectedEdgeId(null);
+      setDebtQueueOpen(false);
+      setUserFocused(false);
+    };
 
-    const focusNode = useCallback(
-      (nodeId, childId = null) => {
-        const box = layout.positions.get(nodeId);
-        if (!box) clearScope();
-        const el = viewportRef.current;
-        setSelected({ nodeId, childId });
-        setSelectedEdgeId(null);
-        setDebtQueueOpen(false);
-        setUserFocused(true);
-        setInspectorTab("overview");
-        if (box && el) {
-          const rect = el.getBoundingClientRect();
-          const targetScale = Math.max(cam.scale, 0.86);
-          const cx = box.x + box.w / 2;
-          const cy = box.y + Math.min(box.h, 240) / 2;
-          setCam({
-            scale: targetScale,
-            x: rect.width / 2 - cx * targetScale,
-            y: rect.height / 2 - cy * targetScale,
-          });
-        }
-      },
-      [layout.positions, cam.scale]
-    );
+    const handleSelectRightMap = (nextKey) => {
+      if (!nextKey || nextKey === compareMapKey) return;
+      if (nextKey === mapKey) {
+        setMapKey(compareMapKey || "primary");
+      }
+      setCompareMapKey(nextKey);
+      setActiveSide("right");
+      setSelected(null);
+      setSelectedEdgeId(null);
+      setDebtQueueOpen(false);
+      setUserFocused(false);
+    };
 
-    const focusEdge = useCallback(
-      (edgeId) => {
-        const edge = (graph?.edges || []).find((e) => e.id === edgeId);
-        setSelectedEdgeId(edgeId);
+    const handleToggleCompare = () => {
+      if (availableMaps.length < 2) return;
+      if (compareMode) {
+        setCompareMode(false);
+        setActiveSide("left");
         setSelected(null);
-        setDebtQueueOpen(false);
-        if (!edge) return;
-        const fromBox = layout.positions.get(edgeFrom(edge));
-        const toBox = layout.positions.get(edgeTo(edge));
-        const el = viewportRef.current;
-        if (fromBox && toBox && el) {
-          const rect = el.getBoundingClientRect();
-          const targetScale = Math.max(cam.scale, 0.82);
-          const cx = (fromBox.x + fromBox.w / 2 + toBox.x + toBox.w / 2) / 2;
-          const cy = (fromBox.y + toBox.y) / 2 + 64;
-          setCam({
-            scale: targetScale,
-            x: rect.width / 2 - cx * targetScale,
-            y: rect.height / 2 - cy * targetScale,
-          });
-        }
-      },
-      [graph?.edges, layout.positions, cam.scale]
-    );
-
-    const activeFocusId = hoveredNodeId || (userFocused ? selected?.nodeId : null) || null;
-    const connectedIds = useMemo(
-      () => collectLineage(activeFocusId, visibleNodes, visibleEdges, userFocused ? selected : null, expanded),
-      [activeFocusId, visibleNodes, visibleEdges, userFocused, selected, expanded]
-    );
-
-    // Pan & zoom handlers
-    const onPointerDownCanvas = (e) => {
-      if (e.button !== 0) return;
-      if (e.target.closest(".mm-node, .mm-edge-pill, .mm-hud-bottom")) return;
-      setPanning(true);
-      panOriginRef.current = { sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y, moved: false };
-      e.currentTarget.setPointerCapture?.(e.pointerId);
-    };
-
-    const onPointerMoveCanvas = (e) => {
-      if (!panning || !panOriginRef.current) return;
-      const dx = e.clientX - panOriginRef.current.sx;
-      const dy = e.clientY - panOriginRef.current.sy;
-      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) panOriginRef.current.moved = true;
-      setCam((prev) => ({ ...prev, x: panOriginRef.current.cx + dx, y: panOriginRef.current.cy + dy }));
-    };
-
-    const onPointerUpCanvas = () => {
-      const wasClick = panning && panOriginRef.current && !panOriginRef.current.moved;
-      setPanning(false);
-      panOriginRef.current = null;
-      if (wasClick) {
-        setUserFocused(false);
         setSelectedEdgeId(null);
-      }
-    };
-
-    const onWheelCanvas = (e) => {
-      e.preventDefault();
-      const el = viewportRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      if (e.ctrlKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-        const mx = e.clientX - rect.left;
-        const my = e.clientY - rect.top;
-        const factor = e.deltaY < 0 ? 1.09 : 0.92;
-        setCam((prev) => {
-          const nextScale = Math.max(0.35, Math.min(1.8, prev.scale * factor));
-          const ratio = nextScale / prev.scale;
-          return {
-            scale: nextScale,
-            x: mx - (mx - prev.x) * ratio,
-            y: my - (my - prev.y) * ratio,
-          };
-        });
+        setUserFocused(false);
       } else {
-        setCam((prev) => ({ ...prev, x: prev.x - e.deltaX, y: prev.y - e.deltaY }));
+        const rightKey = pickCompareMapKey(availableMaps, mapKey, compareMapKey);
+        if (!rightKey) return;
+        setCompareMapKey(rightKey);
+        setCompareMode(true);
+        setPath(null);
+        setActiveSide("left");
+        setDebtQueueOpen(false);
+        setSelected(null);
+        setSelectedEdgeId(null);
+        setUserFocused(false);
       }
     };
 
-    const zoomBy = (factor) => {
-      const el = viewportRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const mx = rect.width / 2;
-      const my = rect.height / 2;
-      setCam((prev) => {
-        const nextScale = Math.max(0.35, Math.min(1.8, prev.scale * factor));
-        const ratio = nextScale / prev.scale;
-        return {
-          scale: nextScale,
-          x: mx - (mx - prev.x) * ratio,
-          y: my - (my - prev.y) * ratio,
-        };
-      });
+    const handleSwapCompare = () => {
+      if (!compareMode || !compareMapKey) return;
+      const prevLeft = mapKey;
+      const prevRight = compareMapKey;
+      setMapKey(prevRight);
+      setCompareMapKey(prevLeft);
+      setActiveSide((curr) => (curr === "left" ? "right" : "left"));
+      setSelected(null);
+      setSelectedEdgeId(null);
+      setUserFocused(false);
     };
 
-    const toggleExpand = (nodeId, force) => {
-      setExpanded((prev) => ({ ...prev, [nodeId]: force !== undefined ? force : !prev[nodeId] }));
+    const handleOpenFullView = (targetKey) => {
+      setCompareMode(false);
+      setActiveSide("left");
+      setSelected(null);
+      setSelectedEdgeId(null);
+      setUserFocused(false);
+      if (targetKey && targetKey !== mapKey) setMapKey(targetKey);
     };
 
-    const allExpandableIds = useMemo(
+    const toggleExpandFor = useCallback((side, nodeId, force) => {
+      const setter = side === "right" ? setCompareExpanded : setExpanded;
+      setter((prev) => ({ ...prev, [nodeId]: force !== undefined ? force : !prev[nodeId] }));
+    }, []);
+
+    const leftExpandableIds = useMemo(
       () => (graph?.nodes || []).filter((n) => (n.children || []).length > 0).map((n) => n.id),
       [graph?.nodes]
     );
-    const anyCollapsed = allExpandableIds.some((id) => !expanded[id]);
-
-    const toggleExpandAll = () => {
+    const leftAnyCollapsed = leftExpandableIds.some((id) => !expanded[id]);
+    const toggleExpandAllLeft = () => {
       const next = {};
-      for (const id of allExpandableIds) next[id] = anyCollapsed;
+      for (const id of leftExpandableIds) next[id] = leftAnyCollapsed;
       setExpanded(next);
     };
 
-    const handleSyncConnections = async () => {
-      if (!canEdit || !graph || appClient.getSnapshot() !== bridge || !businessId || syncing) return;
+    const rightExpandableIds = useMemo(
+      () => (compareGraph?.nodes || []).filter((n) => (n.children || []).length > 0).map((n) => n.id),
+      [compareGraph?.nodes]
+    );
+    const rightAnyCollapsed = rightExpandableIds.some((id) => !compareExpanded[id]);
+    const toggleExpandAllRight = () => {
+      const next = {};
+      for (const id of rightExpandableIds) next[id] = rightAnyCollapsed;
+      setCompareExpanded(next);
+    };
+
+    const handleSyncConnections = async (targetSide = "left") => {
+      const targetGraph = targetSide === "right" ? compareGraph : graph;
+      const targetKey = targetGraph?.mapKey || (targetSide === "right" ? compareMapKey : mapKey);
+      if (!canEdit || !targetGraph || appClient.getSnapshot() !== bridge || !businessId || syncing) return;
       setSyncing(true);
       setNotice(null);
       try {
         const res = await appClient.call("update_money_map", {
           businessId,
-          mapKey,
+          mapKey: targetKey,
           action: "sync_connections",
-          expectedRevision: graph.revision,
+          expectedRevision: targetGraph.revision,
         });
         setNotice(res?.summary || "Synced live Black 4 connections.");
-        await loadMap(businessId, mapKey, { preserveSelection: true });
-      } catch (err) {
+        if (targetSide === "right") {
+          await loadCompareMap(businessId, targetKey, { preserveExpanded: true });
+        } else {
+          await loadMap(businessId, targetKey, { preserveSelection: true });
+        }
+      } catch {
         deny();
       } finally {
         setSyncing(false);
@@ -508,31 +1233,39 @@ export function apply(ctx) {
     const handleAddNote = async () => {
       const text = draftNote.trim();
       const targetId = selected?.nodeId;
-      if (!canEdit || appClient.getSnapshot() !== bridge || !text || !targetId || !businessId || savingNote) return;
+      if (!canEdit || appClient.getSnapshot() !== bridge || !text || !targetId || !businessId || !activeGraph || savingNote) {
+        return;
+      }
+      const targetSide = compareMode ? activeSide : "left";
+      const targetKey = activeGraph.mapKey;
       setSavingNote(true);
       try {
         await appClient.call("update_money_map", {
           businessId,
-          mapKey,
+          mapKey: targetKey,
           action: "add_note",
           nodeId: targetId,
-          expectedRevision: graph.revision,
+          expectedRevision: activeGraph.revision,
           noteText: selectedChild ? `[${selectedChild.id}] ${text}` : text,
         });
         setDraftNote("");
-        await loadMap(businessId, mapKey, { preserveSelection: true });
-      } catch (err) {
+        if (targetSide === "right") {
+          await loadCompareMap(businessId, targetKey, { preserveExpanded: true });
+        } else {
+          await loadMap(businessId, targetKey, { preserveSelection: true });
+        }
+      } catch {
         deny();
       } finally {
         setSavingNote(false);
       }
     };
 
-    const copyAgentRef = (node, child) => {
-      if (!graph) return;
+    const copyAgentRef = (targetGraph, node, child) => {
+      if (!targetGraph) return;
       const target = child || node;
       const spec = resolveToolSpec(target.tool);
-      const refText = formatAgentRef(graph, node, child, spec.name);
+      const refText = formatAgentRef(targetGraph, node, child, spec.name);
       try {
         navigator.clipboard?.writeText(refText);
       } catch {
@@ -543,173 +1276,88 @@ export function apply(ctx) {
     };
 
     const counts = useMemo(() => summarizeGraph(graph), [graph]);
-    const toolEntries = useMemo(() => buildToolCounts(graph?.nodes), [graph?.nodes]);
+    const compareCounts = useMemo(() => summarizeGraph(compareGraph), [compareGraph]);
+    const debtItems = useMemo(() => mapDecisions(activeGraph), [activeGraph]);
+    const frontierSummary = useMemo(() => summarizeFrontiers(activeGraph), [activeGraph]);
+
+    const toolEntries = useMemo(() => {
+      const combined = compareMode
+        ? [...(graph?.nodes || []), ...(compareGraph?.nodes || [])]
+        : graph?.nodes || [];
+      return buildToolCounts(combined);
+    }, [compareMode, graph?.nodes, compareGraph?.nodes]);
 
     const selectedNode = useMemo(
-      () => (graph?.nodes || []).find((n) => n.id === selected?.nodeId) || null,
-      [graph?.nodes, selected]
+      () => (activeGraph?.nodes || []).find((n) => n.id === selected?.nodeId) || null,
+      [activeGraph?.nodes, selected]
     );
     const selectedChild = useMemo(() => {
       if (!selectedNode || !selected?.childId) return null;
       return (selectedNode.children || []).find((c) => c.id === selected.childId) || null;
     }, [selectedNode, selected]);
 
-    // -----------------------------------------------------------------------
-    // SVG Edges & Child Wires
-    // -----------------------------------------------------------------------
-    const childWireElements = [];
-    for (const node of visibleNodes) {
-      if (!expanded[node.id] || !node.children?.length) continue;
-      for (const child of node.children) {
-        if (!Array.isArray(child.targetNodeIds)) continue;
-        const port = layout.childPorts.get(child.id);
-        if (!port) continue;
-        for (const tid of child.targetNodeIds) {
-          const targetBox = layout.positions.get(tid);
-          if (!targetBox) continue;
-          const isActive =
-            selected?.childId === child.id ||
-            (selected?.nodeId === node.id && !selected?.childId) ||
-            hoveredNodeId === node.id ||
-            hoveredNodeId === tid;
-          const st = normalizeStatus(child.status);
-          const stroke = (STATUS_META[st] || STATUS_META.staged).dot;
-          childWireElements.push(
-            h("path", {
-              key: `cw-${child.id}-${tid}`,
-              d: bezierPath(port.xOut, port.y, targetBox.x, targetBox.y + 42),
-              fill: "none",
-              stroke,
-              strokeWidth: isActive ? 2 : 1.15,
-              strokeOpacity: isActive ? 0.92 : connectedIds ? 0.08 : 0.34,
-              strokeDasharray: st === "live" ? undefined : "5 4",
-              className: isActive && st !== "live" ? "mm-edge-flow" : undefined,
-            })
-          );
-        }
+    const relatedOnOther = useMemo(() => {
+      if (!compareMode || !selectedNode || !otherGraph) return new Set();
+      return findRelatedNodeIds(selectedNode, otherGraph);
+    }, [compareMode, selectedNode, otherGraph]);
+
+    const relatedNodesList = useMemo(() => {
+      if (!compareMode || !otherGraph || relatedOnOther.size === 0) return [];
+      return (otherGraph.nodes || []).filter((n) => relatedOnOther.has(n.id));
+    }, [compareMode, otherGraph, relatedOnOther]);
+
+    const focusNodeOnSide = useCallback((side, nodeId, childId = null) => {
+      setActiveSide(side);
+      const ctrl = side === "right" ? rightControllerRef.current : leftControllerRef.current;
+      if (ctrl) {
+        ctrl.focusNode(nodeId, childId);
+      } else {
+        setSelected({ nodeId, childId });
+        setSelectedEdgeId(null);
+        setDebtQueueOpen(false);
+        setUserFocused(true);
+        setInspectorTab("overview");
       }
-    }
+    }, []);
 
-    const edgePathElements = [];
-    const edgePillElements = [];
-    for (const edge of visibleEdges) {
-      const fromId = edgeFrom(edge);
-      const toId = edgeTo(edge);
-      const fromBox = layout.positions.get(fromId);
-      const toBox = layout.positions.get(toId);
-      if (!fromBox || !toBox) continue;
-      const fromNode = visibleNodes.find((n) => n.id === fromId);
-      const toNode = visibleNodes.find((n) => n.id === toId);
-      const coveredByChild =
-        expanded[fromId] &&
-        (fromNode?.children || []).some((c) => (c.targetNodeIds || []).includes(toId));
-      if (coveredByChild) continue;
-
-      if (route && toBox.step !== fromBox.step+1) continue;
-      const geo = route ? traceEdge(fromBox, toBox) : routeEdgeGeometry(fromBox, toBox);
-      const st = normalizeStatus(edge.status);
-      const isFrontierEdge = edge.kind === "gap" || st === "planned" || isFrontierNode(toNode);
-      const isSelectedEdge = selectedEdgeId === edge.id;
-      const isActive =
-        isSelectedEdge ||
-        Boolean(activeFocusId && (fromId === activeFocusId || toId === activeFocusId));
-      const spotlightHit =
-        !spotlightIds ||
-        (mode === "attention" ? isDebtStatus(edge.status) : false) ||
-        (mode === "planned" ? isFrontierEdge : false) ||
-        (spotlightIds.has(fromId) && spotlightIds.has(toId));
-      const dimmed =
-        Boolean(activeFocusId && !isActive && !isSelectedEdge) ||
-        Boolean(spotlightIds && !spotlightHit && !isSelectedEdge);
-      const stroke = isFrontierEdge ? STATUS_META.planned.dot : (STATUS_META[st] || STATUS_META.live).dot;
-
-      edgePathElements.push(
-        h(
-          "g",
-          {
-            key: edge.id,
-            className: "mm-edge-pill",
-            onClick: (ev) => {
-              ev.stopPropagation();
-              setSelectedEdgeId(edge.id);
-              setSelected(null);
-              setDebtQueueOpen(false);
-            },
-          },
-          h("path", {
-            d: geo.d,
-            fill: "none",
-            stroke: "transparent",
-            strokeWidth: 14,
-          }),
-          h("path", {
-            d: geo.d,
-            fill: "none",
-            stroke,
-            strokeWidth: isSelectedEdge ? 3 : isActive ? 2.4 : st === "risk" ? 2.1 : 1.6,
-            strokeOpacity: dimmed ? 0.12 : isSelectedEdge ? 1 : isActive ? 0.95 : 0.62,
-            strokeDasharray: isFrontierEdge || st === "staged" || st === "planned" || st === "attention" ? "6 4" : undefined,
-            className: isActive ? "mm-edge-flow" : undefined,
-          }),
-          h("circle", {
-            cx: geo.endX - 2,
-            cy: geo.endY,
-            r: isActive ? 3.6 : 2.6,
-            fill: stroke,
-            fillOpacity: dimmed ? 0.14 : isActive ? 1 : 0.72,
-          })
-        )
-      );
-
-      const showPill = Boolean(
-        edge.label && (isActive || isSelectedEdge || isDebtStatus(edge.status) || isFrontierEdge || cam.scale >= 0.72)
-      );
-      if (showPill || route) {
-        const pillText = route ? (isFrontierEdge ? "?" : geo.arrow) : edge.label.length > 26 ? `${edge.label.slice(0, 25)}…` : edge.label;
-        const pillW = route ? 25 : Math.min(184, Math.max(54, pillText.length * 6.2 + 18));
-        edgePillElements.push(
-          h(
-            "g",
-            {
-              key: `pill-${edge.id}`,
-              className: "mm-edge-pill",
-              transform: `translate(${geo.labelX}, ${geo.labelY})`,
-              opacity: dimmed ? 0.12 : 1,
-              onClick: (ev) => {
-                ev.stopPropagation();
-                setSelectedEdgeId(edge.id);
-                setSelected(null);
-                setDebtQueueOpen(false);
-              },
-            },
-            h("rect", {
-              x: -pillW / 2,
-              y: -10,
-              width: pillW,
-              height: 20,
-              rx: 10,
-              fill: "var(--surface-panel, #ffffff)",
-              stroke: isSelectedEdge ? "var(--accent-9, #5f55fa)" : stroke,
-              strokeOpacity: isSelectedEdge ? 1 : 0.55,
-              strokeWidth: isSelectedEdge ? 1.8 : 1,
-              strokeDasharray: isFrontierEdge ? "3 2" : undefined,
-            }),
-            h(
-              "text",
-              {
-                x: 0,
-                y: 3.5,
-                textAnchor: "middle",
-                fontSize: route ? 14 : 10,
-                fontWeight: st === "risk" ? 600 : 500,
-                fill: st === "risk" ? "var(--text-danger, #dc2626)" : "var(--text-standard, #18181b)",
-              },
-              pillText
-            )
-          )
-        );
+    const focusEdgeOnSide = useCallback((side, edgeId) => {
+      setActiveSide(side);
+      const ctrl = side === "right" ? rightControllerRef.current : leftControllerRef.current;
+      if (ctrl) {
+        ctrl.focusEdge(edgeId);
+      } else {
+        setSelectedEdgeId(edgeId);
+        setSelected(null);
+        setDebtQueueOpen(false);
       }
-    }
+    }, []);
+
+    const handleSelectNodeOn = useCallback(
+      (side) => (nodeId, childId = null) => {
+        setActiveSide(side);
+        setSelected({ nodeId, childId });
+        setSelectedEdgeId(null);
+        setDebtQueueOpen(false);
+        setUserFocused(true);
+        setInspectorTab("overview");
+      },
+      []
+    );
+
+    const handleSelectEdgeOn = useCallback(
+      (side) => (edgeId) => {
+        setActiveSide(side);
+        setSelectedEdgeId(edgeId);
+        setSelected(null);
+        setDebtQueueOpen(false);
+      },
+      []
+    );
+
+    const handleClearFocus = useCallback(() => {
+      setUserFocused(false);
+      setSelectedEdgeId(null);
+    }, []);
 
     // -----------------------------------------------------------------------
     // Generic Data-Driven Inspector Drawer (Debt Queue, Edge, Frontier, Node)
@@ -721,23 +1369,43 @@ export function apply(ctx) {
       }
     }
 
-    function evidence(node) {
+    function evidence(targetGraph, node) {
       const attrs = node?.attributes || {};
       const fields = ["Owner", "Expected", "Evidence basis", "Checked", "Missing", "Next check", "Job", "Baseline", "Outcome"];
-      const source = graph.availableConnections?.find(c => c.connectionId === node?.connectionId);
-      return h("div", { className: "mm-evidence" },
-        fields.filter(k => attrs[k]).map(k => h("div", { key: k },
-          h("strong", null, k), h("span", null, String(attrs[k])))),
-        source && h("div", null, h("strong", null, "Account"),
-          h("span", null, [source.displayName, source.health, source.accessLevel?.replaceAll("_"," ")].filter(Boolean).join(" · "))),
-        h("div", { className: "mm-jumps" },
+      const source = targetGraph?.availableConnections?.find((c) => c.connectionId === node?.connectionId);
+      return h(
+        "div",
+        { className: "mm-evidence" },
+        fields
+          .filter((k) => attrs[k])
+          .map((k) => h("div", { key: k }, h("strong", null, k), h("span", null, String(attrs[k])))),
+        source &&
+          h(
+            "div",
+            null,
+            h("strong", null, "Account"),
+            h(
+              "span",
+              null,
+              [source.displayName, source.health, source.accessLevel?.replaceAll("_", " ")].filter(Boolean).join(" · ")
+            )
+          ),
+        h(
+          "div",
+          { className: "mm-jumps" },
           h("button", { type: "button", className: "mm-btn", onClick: () => openCore("tools", node.connectionId) }, "Tools"),
           h("button", { type: "button", className: "mm-btn", onClick: () => openCore("data") }, "Data health"),
-          attrs["Job ID"] && h("button", { type: "button", className: "mm-btn", onClick: () => openCore("jobs", attrs["Job ID"]) }, "Jobs")));
+          attrs["Job ID"] &&
+            h("button", { type: "button", className: "mm-btn", onClick: () => openCore("jobs", attrs["Job ID"]) }, "Jobs")
+        )
+      );
     }
 
     function renderInspector() {
-      if (!graph) return null;
+      const inspGraph = activeGraph;
+      if (!inspGraph) return null;
+      const inspSide = compareMode ? activeSide : "left";
+      const oppositeSide = inspSide === "right" ? "left" : "right";
 
       if (debtQueueOpen) {
         return h(
@@ -752,8 +1420,16 @@ export function apply(ctx) {
               h(
                 "div",
                 null,
-                h("div", { style: { fontSize: 11, color: "var(--text-danger, #dc2626)", fontWeight: 600 } }, "DECISIONS"),
-                h("div", { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", marginTop: 2 } }, `${debtItems.length} questions to investigate`)
+                h(
+                  "div",
+                  { style: { fontSize: 11, color: "var(--text-danger, #dc2626)", fontWeight: 600 } },
+                  compareMode ? `DECISIONS · ${inspGraph.title}` : "DECISIONS"
+                ),
+                h(
+                  "div",
+                  { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", marginTop: 2 } },
+                  `${debtItems.length} questions to investigate`
+                )
               ),
               h(
                 "button",
@@ -780,23 +1456,42 @@ export function apply(ctx) {
               : h(
                   "div",
                   { style: { display: "flex", flexDirection: "column", gap: 8 } },
-                  debtItems.map(item => h("section", { key: item.id, className: "mm-decision" },
-                    h("strong", null, item.title),
-                    h("small", null, `${item.count} flag${item.count === 1 ? "" : "s"} · ${item.members.size} linked card${item.members.size === 1 ? "" : "s"}`),
-                    [...item.members.values()].map(node => h("button", {
-                      key: node.id, type: "button", className: "mm-debt-card",
-                      "data-status": item.status, onClick: () => focusNode(node.id)
-                    }, node.title, h("small", null, node.subtitle)))))
+                  debtItems.map((item) =>
+                    h(
+                      "section",
+                      { key: item.id, className: "mm-decision" },
+                      h("strong", null, item.title),
+                      h(
+                        "small",
+                        null,
+                        `${item.count} flag${item.count === 1 ? "" : "s"} · ${item.members.size} linked card${item.members.size === 1 ? "" : "s"}`
+                      ),
+                      [...item.members.values()].map((node) =>
+                        h(
+                          "button",
+                          {
+                            key: node.id,
+                            type: "button",
+                            className: "mm-debt-card",
+                            "data-status": item.status,
+                            onClick: () => focusNodeOnSide(inspSide, node.id),
+                          },
+                          node.title,
+                          h("small", null, node.subtitle)
+                        )
+                      )
+                    )
+                  )
                 )
           )
         );
       }
 
       if (selectedEdgeId) {
-        const edge = (graph.edges || []).find((e) => e.id === selectedEdgeId);
+        const edge = (inspGraph.edges || []).find((e) => e.id === selectedEdgeId);
         if (!edge) return null;
-        const fromNode = (graph.nodes || []).find((n) => n.id === edgeFrom(edge));
-        const toNode = (graph.nodes || []).find((n) => n.id === edgeTo(edge));
+        const fromNode = (inspGraph.nodes || []).find((n) => n.id === edgeFrom(edge));
+        const toNode = (inspGraph.nodes || []).find((n) => n.id === edgeTo(edge));
         const isGapEdge = edge.kind === "gap" || normalizeStatus(edge.status) === "planned" || isFrontierNode(toNode);
         return h(
           "aside",
@@ -810,8 +1505,16 @@ export function apply(ctx) {
               h(
                 "div",
                 { style: { minWidth: 0 } },
-                h("div", { style: { fontSize: 11, color: "var(--text-metadata)" } }, isGapEdge ? "UNCONNECTED HANDOFF" : `FLOW · ${(edge.kind || "LINK").toUpperCase()}`),
-                h("div", { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", lineHeight: 1.25, marginTop: 2 } }, edge.label || `${fromNode?.title || "?"} → ${toNode?.title || "?"}`)
+                h(
+                  "div",
+                  { style: { fontSize: 11, color: "var(--text-metadata)" } },
+                  `${compareMode ? `${inspSide === "right" ? "RIGHT" : "LEFT"} · ` : ""}${isGapEdge ? "UNCONNECTED HANDOFF" : `FLOW · ${(edge.kind || "LINK").toUpperCase()}`}`
+                ),
+                h(
+                  "div",
+                  { style: { fontSize: 15, fontWeight: 500, color: "var(--text-standard)", lineHeight: 1.25, marginTop: 2 } },
+                  edge.label || `${fromNode?.title || "?"} → ${toNode?.title || "?"}`
+                )
               ),
               h(
                 "button",
@@ -845,9 +1548,7 @@ export function apply(ctx) {
             h(
               "div",
               null,
-              toNode && h("div", null,
-                h("div", { className: "mm-insp-section-title" }, "Receiving step"),
-                evidence(toNode)),
+              toNode && h("div", null, h("div", { className: "mm-insp-section-title" }, "Receiving step"), evidence(inspGraph, toNode)),
               h("div", { className: "mm-insp-section-title" }, "Endpoints"),
               h(
                 "div",
@@ -855,14 +1556,14 @@ export function apply(ctx) {
                 fromNode &&
                   h(
                     "button",
-                    { type: "button", className: "mm-link-chip", onClick: () => focusNode(fromNode.id) },
+                    { type: "button", className: "mm-link-chip", onClick: () => focusNodeOnSide(inspSide, fromNode.id) },
                     h(ToolBadge, { toolId: fromNode.tool, small: true }),
                     h("span", null, `From: ${fromNode.title}`)
                   ),
                 toNode &&
                   h(
                     "button",
-                    { type: "button", className: "mm-link-chip", onClick: () => focusNode(toNode.id) },
+                    { type: "button", className: "mm-link-chip", onClick: () => focusNodeOnSide(inspSide, toNode.id) },
                     h(ToolBadge, { toolId: toNode.tool, small: true }),
                     h("span", null, `To: ${toNode.title}`)
                   )
@@ -876,16 +1577,18 @@ export function apply(ctx) {
       const target = selectedChild || selectedNode;
       const targetId = target.id;
       const notes = selectedChild
-        ? [...notesForTarget(graph.notes, targetId), ...notesForTarget(graph.notes, selectedNode.id)
-            .filter(n => n.text?.startsWith(`[${targetId}] `))]
-        : notesForTarget(graph.notes, targetId);
-      const upstream = (graph.edges || [])
+        ? [
+            ...notesForTarget(inspGraph.notes, targetId),
+            ...notesForTarget(inspGraph.notes, selectedNode.id).filter((n) => n.text?.startsWith(`[${targetId}] `)),
+          ]
+        : notesForTarget(inspGraph.notes, targetId);
+      const upstream = (inspGraph.edges || [])
         .filter((e) => edgeTo(e) === selectedNode.id)
-        .map((e) => ({ edge: e, node: (graph.nodes || []).find((n) => n.id === edgeFrom(e)) }))
+        .map((e) => ({ edge: e, node: (inspGraph.nodes || []).find((n) => n.id === edgeFrom(e)) }))
         .filter((x) => x.node);
-      const downstream = (graph.edges || [])
+      const downstream = (inspGraph.edges || [])
         .filter((e) => edgeFrom(e) === selectedNode.id)
-        .map((e) => ({ edge: e, node: (graph.nodes || []).find((n) => n.id === edgeTo(e)) }))
+        .map((e) => ({ edge: e, node: (inspGraph.nodes || []).find((n) => n.id === edgeTo(e)) }))
         .filter((x) => x.node);
 
       const hasChildren = Boolean(selectedNode.children?.length && !selectedChild);
@@ -893,6 +1596,7 @@ export function apply(ctx) {
       const hasAttributes = attrEntries.length > 0;
       const targetTool = resolveToolSpec(target.tool || selectedNode.tool);
       const isPlanned = isFrontierNode(selectedChild ? target : selectedNode);
+      const currentExpanded = inspSide === "right" ? compareExpanded : expanded;
 
       return h(
         "aside",
@@ -935,7 +1639,9 @@ export function apply(ctx) {
                   : h(
                       "div",
                       { style: { fontSize: 11, color: "var(--text-metadata)" } },
-                      selectedNode.toolLabel || targetTool.name
+                      compareMode
+                        ? `${inspSide === "right" ? "Right" : "Left"} · ${inspGraph.mapKey} · ${selectedNode.toolLabel || targetTool.name}`
+                        : selectedNode.toolLabel || targetTool.name
                     ),
                 h(
                   "div",
@@ -971,7 +1677,7 @@ export function apply(ctx) {
                 {
                   type: "button",
                   className: "mm-btn",
-                  onClick: () => copyAgentRef(selectedNode, selectedChild),
+                  onClick: () => copyAgentRef(inspGraph, selectedNode, selectedChild),
                   title: "Copy structured object reference for any local or cloud agent",
                 },
                 h(SvgIcon, {
@@ -1071,7 +1777,33 @@ export function apply(ctx) {
                     { style: { margin: 0, fontSize: 13, lineHeight: 1.5, color: "var(--text-standard)" } },
                     target.summary || selectedNode.subtitle || "No description recorded yet."
                   ),
-              !selectedChild && evidence(selectedNode),
+              compareMode &&
+                relatedNodesList.length > 0 &&
+                otherGraph &&
+                h(
+                  "div",
+                  null,
+                  h("div", { className: "mm-insp-section-title" }, `Related on ${otherGraph.title || otherGraph.mapKey}`),
+                  h(
+                    "div",
+                    { style: { display: "flex", flexWrap: "wrap", gap: 6 } },
+                    relatedNodesList.map((rn) =>
+                      h(
+                        "button",
+                        {
+                          key: rn.id,
+                          type: "button",
+                          className: "mm-link-chip",
+                          onClick: () => focusNodeOnSide(oppositeSide, rn.id),
+                        },
+                        h(ToolBadge, { toolId: rn.tool, small: true }),
+                        h("span", null, rn.title),
+                        h(StatusPill, { status: rn.status, compact: true })
+                      )
+                    )
+                  )
+                ),
+              !selectedChild && evidence(inspGraph, selectedNode),
               h(
                 "div",
                 null,
@@ -1167,9 +1899,9 @@ export function apply(ctx) {
                       type: "button",
                       className: "mm-btn",
                       style: { alignSelf: "flex-start" },
-                      onClick: () => toggleExpand(selectedNode.id),
+                      onClick: () => toggleExpandFor(inspSide, selectedNode.id),
                     },
-                    expanded[selectedNode.id]
+                    currentExpanded[selectedNode.id]
                       ? `Collapse ${selectedNode.children.length} ${selectedNode.expandableLabel || "items"} on map`
                       : `Expand ${selectedNode.children.length} ${selectedNode.expandableLabel || "items"} on map`
                   )
@@ -1194,7 +1926,7 @@ export function apply(ctx) {
                               key: edge.id,
                               type: "button",
                               className: "mm-link-chip",
-                              onClick: () => focusNode(node.id),
+                              onClick: () => focusNodeOnSide(inspSide, node.id),
                             },
                             h(ToolBadge, { toolId: node.tool, small: true }),
                             h("span", null, node.title),
@@ -1218,7 +1950,7 @@ export function apply(ctx) {
                               key: edge.id,
                               type: "button",
                               className: "mm-link-chip",
-                              onClick: () => focusNode(node.id),
+                              onClick: () => focusNodeOnSide(inspSide, node.id),
                             },
                             h(ToolBadge, { toolId: node.tool, small: true }),
                             h("span", null, node.title),
@@ -1242,7 +1974,7 @@ export function apply(ctx) {
                     key: c.id,
                     className: "mm-child-row",
                     onClick: () => {
-                      toggleExpand(selectedNode.id, true);
+                      toggleExpandFor(inspSide, selectedNode.id, true);
                       setSelected({ nodeId: selectedNode.id, childId: c.id });
                       setInspectorTab("overview");
                     },
@@ -1297,28 +2029,30 @@ export function apply(ctx) {
                       h("div", { style: { fontSize: 12.5, lineHeight: 1.45, color: "var(--text-standard)" } }, n.text)
                     )
                   ),
-              canEdit && h("textarea", {
-                className: "mm-textarea",
-                rows: 3,
-                placeholder: `Add optimization note or decision for ${target.title}…`,
-                value: draftNote,
-                onChange: (e) => setDraftNote(e.target.value),
-                onKeyDown: (e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") void handleAddNote();
-                },
-              }),
-              canEdit && h(
-                "button",
-                {
-                  type: "button",
-                  className: "mm-btn",
-                  disabled: savingNote || !draftNote.trim(),
-                  "data-active": draftNote.trim().length > 0,
-                  onClick: () => void handleAddNote(),
-                  style: { alignSelf: "flex-end" },
-                },
-                savingNote ? "Saving…" : "Save note"
-              )
+              canEdit &&
+                h("textarea", {
+                  className: "mm-textarea",
+                  rows: 3,
+                  placeholder: `Add optimization note or decision for ${target.title}…`,
+                  value: draftNote,
+                  onChange: (e) => setDraftNote(e.target.value),
+                  onKeyDown: (e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") void handleAddNote();
+                  },
+                }),
+              canEdit &&
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mm-btn",
+                    disabled: savingNote || !draftNote.trim(),
+                    "data-active": draftNote.trim().length > 0,
+                    onClick: () => void handleAddNote(),
+                    style: { alignSelf: "flex-end" },
+                  },
+                  savingNote ? "Saving…" : "Save note"
+                )
             )
         )
       );
@@ -1327,7 +2061,115 @@ export function apply(ctx) {
     // -----------------------------------------------------------------------
     // Render Full Money Map Workspace
     // -----------------------------------------------------------------------
-    const dotSize = Math.max(12, Math.round(22 * cam.scale));
+    const hasMultipleMaps = availableMaps.length > 1;
+    const inspectorOpen = Boolean(debtQueueOpen || selectedEdgeId || selectedNode);
+    const leftFitTrigger = graph
+      ? JSON.stringify([compareMode, compareMode ? inspectorOpen : null, graph.businessId, graph.mapKey, route?.label || null, search, toolFilter])
+      : null;
+    const rightFitTrigger =
+      compareMode && compareGraph
+        ? JSON.stringify([compareMode, inspectorOpen, compareGraph.businessId, compareGraph.mapKey, search, toolFilter])
+        : null;
+
+    function renderPaneBar(side) {
+      const isRight = side === "right";
+      const paneGraph = isRight ? compareGraph : graph;
+      const paneKey = isRight ? compareMapKey || "" : mapKey;
+      const paneCounts = isRight ? compareCounts : counts;
+      const scalePct = isRight ? rightScalePct : leftScalePct;
+      const expandableIds = isRight ? rightExpandableIds : leftExpandableIds;
+      const anyCollapsed = isRight ? rightAnyCollapsed : leftAnyCollapsed;
+      const toggleAll = isRight ? toggleExpandAllRight : toggleExpandAllLeft;
+      const ctrlRef = isRight ? rightControllerRef : leftControllerRef;
+      const onSelectKey = isRight ? handleSelectRightMap : handleSelectLeftMap;
+      const isActivePane = activeSide === side;
+
+      return h(
+        "div",
+        {
+          className: "mm-pane-bar",
+          "data-active-pane": isActivePane,
+          onClick: () => setActiveSide(side),
+        },
+        h(
+          "div",
+          { className: "mm-pane-left" },
+          h("span", { className: "mm-pane-tag" }, isRight ? "Right" : "Left"),
+          h(
+            "select",
+            {
+              className: "mm-map-select",
+              "aria-label": isRight ? "Right map view" : "Left map view",
+              value: paneKey,
+              onChange: (e) => onSelectKey(e.target.value),
+            },
+            availableMaps.map((m) =>
+              h("option", { key: m.mapKey, value: m.mapKey }, m.title)
+            )
+          ),
+          paneGraph
+            ? h("span", { className: "mm-illum-pill", title: "Saved map revision" }, `Rev ${paneGraph.revision ?? 0}`)
+            : null,
+          paneGraph
+            ? h("span", { className: "mm-pane-meta" }, `${paneCounts.nodes} cards · ${paneGraph.edges?.length || 0} links`)
+            : null
+        ),
+        h(
+          "div",
+          { className: "mm-pane-controls" },
+          expandableIds.length > 0
+            ? h(
+                "button",
+                { type: "button", className: "mm-btn", onClick: toggleAll },
+                anyCollapsed ? "Expand" : "Collapse"
+              )
+            : null,
+          h(
+            "button",
+            {
+              type: "button",
+              className: "mm-btn mm-btn-icon",
+              onClick: () => ctrlRef.current?.zoomBy(0.86),
+              title: isRight ? "Zoom out right map" : "Zoom out left map",
+              "aria-label": isRight ? "Zoom out right map" : "Zoom out left map",
+            },
+            h(SvgIcon, { paths: "M5 12h14", size: 12 })
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "mm-btn",
+              onClick: () => ctrlRef.current?.fitToView(),
+              title: isRight ? "Fit right map to view" : "Fit left map to view",
+              style: { minWidth: 46, fontVariantNumeric: "tabular-nums" },
+            },
+            `${scalePct}%`
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "mm-btn mm-btn-icon",
+              onClick: () => ctrlRef.current?.zoomBy(1.16),
+              title: isRight ? "Zoom in right map" : "Zoom in left map",
+              "aria-label": isRight ? "Zoom in right map" : "Zoom in left map",
+            },
+            h(SvgIcon, { paths: ["M12 5v14", "M5 12h14"], size: 12 })
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "mm-btn",
+              onClick: () => handleOpenFullView(paneKey),
+              title: "Open this map full screen",
+            },
+            "Full view"
+          )
+        )
+      );
+    }
 
     return h(
       "div",
@@ -1357,24 +2199,75 @@ export function apply(ctx) {
             h(
               "div",
               { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
-              h("span", { className: "mm-title" }, graph?.title || "Money Map"),
+              h("span", { className: "mm-title" }, compareMode ? "Side-by-side compare" : graph?.title || "Money Map"),
               h("span", { className: "mm-mono-chip" }, businessName || businessId),
-              frontierSummary.total > 0
+              !compareMode && frontierSummary.total > 0
                 ? h(
                     "span",
                     { className: "mm-illum-pill", title: "Saved map revision" },
-                    `Rev ${graph.revision ?? 0}`
+                    `Rev ${graph?.revision ?? 0}`
                   )
                 : null
             ),
             h(
               "div",
               { className: "mm-sub" },
-              loading && !graph
+              compareMode
+                ? `${graph?.title || mapKey} vs ${compareGraph?.title || compareMapKey || "…"}`
+                : loading && !graph
                 ? "Loading live map from Platform Control…"
                 : `${counts.nodes} cards · ${counts.children} details · ${graph?.edges?.length || 0} links${graph?.persisted === false ? " · starter map" : ""}`
             )
-          )
+          ),
+          hasMultipleMaps
+            ? h(
+                "div",
+                { className: "mm-map-switcher" },
+                !compareMode &&
+                  h(
+                    "select",
+                    {
+                      className: "mm-map-select",
+                      "aria-label": "Map view",
+                      value: mapKey,
+                      onChange: (e) => handleSelectLeftMap(e.target.value),
+                    },
+                    availableMaps.map((m) =>
+                      h("option", { key: m.mapKey, value: m.mapKey }, m.title)
+                    )
+                  ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mm-btn",
+                    "data-active": compareMode,
+                    "aria-pressed": compareMode,
+                    onClick: handleToggleCompare,
+                    title: compareMode ? "Return to single map view" : "Compare two map views side by side",
+                  },
+                  h(SvgIcon, {
+                    paths: [
+                      "M4 5m0 2a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-12a2 2 0 0 1-2-2z",
+                      "M12 5v14",
+                    ],
+                    size: 13,
+                  }),
+                  compareMode ? "Single view" : "Side by side"
+                ),
+                compareMode &&
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "mm-btn",
+                      onClick: handleSwapCompare,
+                      title: "Swap left and right map views",
+                    },
+                    "Swap"
+                  )
+              )
+            : null
         ),
 
         // Universal Spotlight Switcher (highlights in place without hiding the business)
@@ -1438,9 +2331,16 @@ export function apply(ctx) {
               type: "text",
               placeholder: "Find system, flow, ID…",
               value: search,
-              onChange: (e) => { setPath(null); setSearch(e.target.value); },
+              onChange: (e) => {
+                setPath(null);
+                setSearch(e.target.value);
+              },
               onKeyDown: (e) => {
-                if (e.key === "Enter" && visibleNodes[0]) focusNode(visibleNodes[0].id);
+                if (e.key === "Enter") {
+                  const ctrl = activeSide === "right" && compareMode ? rightControllerRef.current : leftControllerRef.current;
+                  const first = ctrl?.visibleNodes?.[0];
+                  if (first) focusNodeOnSide(compareMode ? activeSide : "left", first.id);
+                }
                 if (e.key === "Escape") setSearch("");
               },
             }),
@@ -1457,55 +2357,75 @@ export function apply(ctx) {
                 )
               : null
           ),
-          allExpandableIds.length > 0
+          !compareMode && leftExpandableIds.length > 0
             ? h(
                 "button",
-                { type: "button", className: "mm-btn", onClick: toggleExpandAll },
-                anyCollapsed ? "Expand all" : "Collapse all"
+                { type: "button", className: "mm-btn", onClick: toggleExpandAllLeft },
+                leftAnyCollapsed ? "Expand all" : "Collapse all"
               )
             : null,
-          h(
-            "button",
-            { type: "button", className: "mm-btn mm-btn-icon", onClick: () => zoomBy(0.86), title: "Zoom out" },
-            h(SvgIcon, { paths: "M5 12h14", size: 13 })
-          ),
+          !compareMode &&
+            h(
+              "button",
+              {
+                type: "button",
+                className: "mm-btn mm-btn-icon",
+                onClick: () => leftControllerRef.current?.zoomBy(0.86),
+                title: "Zoom out",
+              },
+              h(SvgIcon, { paths: "M5 12h14", size: 13 })
+            ),
+          !compareMode &&
+            h(
+              "button",
+              {
+                type: "button",
+                className: "mm-btn",
+                onClick: () => leftControllerRef.current?.fitToView(),
+                title: "Fit entire Money Map to view",
+                style: { minWidth: 54, fontVariantNumeric: "tabular-nums" },
+              },
+              `${leftScalePct}%`
+            ),
+          !compareMode &&
+            h(
+              "button",
+              {
+                type: "button",
+                className: "mm-btn mm-btn-icon",
+                onClick: () => leftControllerRef.current?.zoomBy(1.16),
+                title: "Zoom in",
+              },
+              h(SvgIcon, { paths: ["M12 5v14", "M5 12h14"], size: 13 })
+            ),
+          canEdit &&
+            graph &&
+            h(
+              "button",
+              {
+                type: "button",
+                className: "mm-btn",
+                disabled: syncing,
+                onClick: () => void handleSyncConnections(compareMode ? activeSide : "left"),
+                title: "Sync live Black 4 connections & warehouse onto this Money Map",
+              },
+              syncing ? "Syncing…" : "Sync connections"
+            ),
           h(
             "button",
             {
               type: "button",
               className: "mm-btn",
-              onClick: fitToView,
-              title: "Fit entire Money Map to view",
-              style: { minWidth: 54, fontVariantNumeric: "tabular-nums" },
-            },
-            `${Math.round(cam.scale * 100)}%`
-          ),
-          h(
-            "button",
-            { type: "button", className: "mm-btn mm-btn-icon", onClick: () => zoomBy(1.16), title: "Zoom in" },
-            h(SvgIcon, { paths: ["M12 5v14", "M5 12h14"], size: 13 })
-          ),
-          canEdit && graph && h(
-            "button",
-            {
-              type: "button",
-              className: "mm-btn",
-              disabled: syncing,
-              onClick: () => void handleSyncConnections(),
-              title: "Sync live Black 4 connections & warehouse onto this Money Map",
-            },
-            syncing ? "Syncing…" : "Sync connections"
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              className: "mm-btn",
-              disabled: loading,
-              onClick: () => void loadMap(businessId, mapKey, { preserveSelection: true }),
+              disabled: loading || compareLoading,
+              onClick: () => {
+                void loadMap(businessId, mapKey, { preserveSelection: true });
+                if (compareMode && compareMapKey) {
+                  void loadCompareMap(businessId, compareMapKey, { preserveExpanded: true });
+                }
+              },
               title: "Reload latest Money Map from Platform Control",
             },
-            loading ? "Loading…" : "Refresh"
+            loading || compareLoading ? "Loading…" : "Refresh"
           )
         )
       ),
@@ -1550,7 +2470,10 @@ export function apply(ctx) {
                 type: "button",
                 className: "mm-tool-chip",
                 "data-active": toolFilter === toolId,
-                onClick: () => { setPath(null); setToolFilter((curr) => (curr === toolId ? "all" : toolId)); },
+                onClick: () => {
+                  setPath(null);
+                  setToolFilter((curr) => (curr === toolId ? "all" : toolId));
+                },
               },
               h(ToolBadge, { toolId, small: true }),
               h("span", null, t.name),
@@ -1562,334 +2485,158 @@ export function apply(ctx) {
           ? h(
               "span",
               { style: { fontSize: 11, color: "var(--text-metadata)", whiteSpace: "nowrap" } },
-              "Click any system or handoff to inspect · Drag to pan · Scroll to zoom"
+              compareMode
+                ? "Click any card on either side to inspect & highlight counterparts"
+                : "Click any system or handoff to inspect · Drag to pan · Scroll to zoom"
             )
           : null
       ),
 
-      routes.length > 0 && h("nav", { className: "mm-route", "aria-label": "Business paths" },
-        h("select", {
-          "aria-label": "Trace a path", value: route?.label || "",
-          onChange: e => {
-            const next = routes.find(r => r.label === e.target.value);
-            clearScope();
-            setPath(next?.label || null);
-            setDebtQueueOpen(false);
-            setSelectedEdgeId(null);
-            setMode("all");
-            setUserFocused(false);
-            setExpanded({});
-            setSelected(next ? { nodeId: next.steps[0].id } : null);
-            setInspectorTab("overview");
-          }
-        }, h("option", { value: "" }, "All paths"),
-          routes.map(r => h("option", { key: r.label, value: r.label }, r.label))),
-        !route && h("span", null, "Choose a path to trace the steps. Each ? marks a gap."),
-        route?.steps.map((node,i,steps) => {
-          const link = i && graph.edges?.find(e => edgeFrom(e) === steps[i-1].id && edgeTo(e) === node.id);
-          return h(React.Fragment, { key: node.id },
-            i > 0 && (link ? h("button", { type: "button", className: "mm-handoff",
-              title: link.summary || link.label, "aria-label": "Inspect handoff to " + node.title,
-              onClick: () => focusEdge(link.id) }, link.kind === "gap" || link.status === "planned" ? "?" : "→")
-              : h("span", { title: "No direct link recorded" }, "⋯")),
-            h("button", { type: "button", className: "mm-step", "aria-pressed": selected?.nodeId === node.id,
-              onClick: () => focusNode(node.id) }, node.attributes["Short label"] || node.title));
-        })),
+      !compareMode &&
+        routes.length > 0 &&
+        h(
+          "nav",
+          { className: "mm-route", "aria-label": "Business paths" },
+          h(
+            "select",
+            {
+              "aria-label": "Trace a path",
+              value: route?.label || "",
+              onChange: (e) => {
+                const next = routes.find((r) => r.label === e.target.value);
+                clearScope();
+                setPath(next?.label || null);
+                setDebtQueueOpen(false);
+                setSelectedEdgeId(null);
+                setMode("all");
+                setUserFocused(false);
+                setExpanded({});
+                setSelected(next ? { nodeId: next.steps[0].id } : null);
+                setInspectorTab("overview");
+              },
+            },
+            h("option", { value: "" }, "All paths"),
+            routes.map((r) => h("option", { key: r.label, value: r.label }, r.label))
+          ),
+          !route && h("span", null, "Choose a path to trace the steps. Each ? marks a gap."),
+          route?.steps.map((node, i, steps) => {
+            const link = i && graph.edges?.find((e) => edgeFrom(e) === steps[i - 1].id && edgeTo(e) === node.id);
+            return h(
+              React.Fragment,
+              { key: node.id },
+              i > 0 &&
+                (link
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "mm-handoff",
+                        title: link.summary || link.label,
+                        "aria-label": "Inspect handoff to " + node.title,
+                        onClick: () => focusEdgeOnSide("left", link.id),
+                      },
+                      link.kind === "gap" || link.status === "planned" ? "?" : "→"
+                    )
+                  : h("span", { title: "No direct link recorded" }, "⋯")),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "mm-step",
+                  "aria-pressed": selected?.nodeId === node.id,
+                  onClick: () => focusNodeOnSide("left", node.id),
+                },
+                node.attributes["Short label"] || node.title
+              )
+            );
+          })
+        ),
 
-      // Workspace Split: Infinite Canvas + Inspector Drawer
+      // Workspace Split: Single Canvas or Side-by-Side Compare Grid + Inspector Drawer
       h(
         "div",
-        { className: "mm-workspace" },
-        h(
-          "div",
-          {
-            ref: viewportRef,
-            className: "mm-canvas-viewport",
-            "data-tracing": Boolean(route),
-            "data-panning": panning,
-            onPointerDown: onPointerDownCanvas,
-            onPointerMove: onPointerMoveCanvas,
-            onPointerUp: onPointerUpCanvas,
-            onPointerCancel: onPointerUpCanvas,
-            onWheel: onWheelCanvas,
-            onDoubleClick: (e) => {
-              if (!e.target.closest(".mm-node, .mm-hud-bottom")) fitToView();
-            },
-            style: {
-              backgroundImage: `radial-gradient(var(--texture-dots-color, rgba(128,128,128,0.22)) 1.15px, transparent 1.15px)`,
-              backgroundSize: `${dotSize}px ${dotSize}px`,
-              backgroundPosition: `${cam.x % dotSize}px ${cam.y % dotSize}px`,
-            },
-          },
-          h(
-            "div",
-            {
-              className: "mm-world",
-              style: {
-                width: layout.worldW,
-                height: layout.worldH,
-                transform: `translate3d(${cam.x}px, ${cam.y}px, 0) scale(${cam.scale})`,
-              },
-            },
-            layout.stageBoxes.map(({ lane, x, y, w, h: sh }) =>
-              h(
-                "div",
-                {
-                  key: lane.id,
-                  className: "mm-stage-col",
-                  style: { left: x, top: y, width: w, height: sh },
-                },
-                h(
-                  "div",
-                  { className: "mm-stage-header" },
-                  h("span", { className: "mm-stage-title" }, lane.title),
-                  lane.subtitle ? h("span", { className: "mm-stage-sub" }, lane.subtitle) : null
-                )
-              )
-            ),
-
-            h(
-              "svg",
-              {
-                width: layout.worldW,
-                height: layout.worldH,
-                style: { position: "absolute", top: 0, left: 0, pointerEvents: "none", overflow: "visible", zIndex: 2 },
-              },
-              edgePathElements,
-              childWireElements
-            ),
-
-            h(
-              "svg",
-              {
-                width: layout.worldW,
-                height: layout.worldH,
-                style: { position: "absolute", top: 0, left: 0, pointerEvents: "none", overflow: "visible", zIndex: 7 },
-              },
-              edgePillElements
-            ),
-
-            visibleNodes.map((node) => {
-              const box = layout.positions.get(node.id);
-              if (!box) return null;
-              const isSelected = selected?.nodeId === node.id && !selected?.childId;
-              const hasChildren = Array.isArray(node.children) && node.children.length > 0;
-              const isExpanded = Boolean(expanded[node.id]);
-              const isFrontier = isFrontierNode(node);
-              const isDimmed =
-                Boolean(connectedIds && !connectedIds.has(node.id)) ||
-                Boolean(spotlightIds && !spotlightIds.has(node.id));
-              const noteCount = notesForTarget(graph?.notes, node.id).length;
-              const st = normalizeStatus(node.status);
-              const t = resolveToolSpec(node.tool);
-              const topMetrics = Array.isArray(node.metrics) ? node.metrics.slice(0, 2) : [];
-
-              return h(
-                "div",
-                {
-                  key: node.id,
-                  className: "mm-node",
-                  "data-selected": isSelected,
-                  "data-dimmed": isDimmed,
-                  "data-planned": st === "planned",
-                  "data-frontier": isFrontier,
-                  "data-risk": st === "risk",
-                  "data-attention": st === "attention",
-                  style: {
-                    left: box.x,
-                    top: box.y,
-                    width: box.w,
-                    zIndex: isSelected ? 9 : 4,
-                  },
-                  onMouseEnter: () => setHoveredNodeId(node.id),
-                  onMouseLeave: () => setHoveredNodeId((curr) => (curr === node.id ? null : curr)),
-                  onClick: (e) => {
-                    e.stopPropagation();
-                    setSelected({ nodeId: node.id, childId: null });
-                    setSelectedEdgeId(null);
-                    setDebtQueueOpen(false);
-                    setUserFocused(true);
-                    setInspectorTab("overview");
-                    if (hasChildren && (node.kind === "website" || node.kind === "form") && !expanded[node.id]) {
-                      toggleExpand(node.id, true);
-                    }
-                  },
-                },
-                h(
-                  "div",
-                  { className: "mm-node-body" },
-                  h(
-                    "div",
-                    { className: "mm-node-head" },
-                    h(
-                      "div",
-                      { className: "mm-node-tool" },
-                      route && h("strong", { className: "mm-step-number" }, String(box.step).padStart(2,"0")),
-                      h(ToolBadge, { toolId: node.tool }),
-                      h("span", { className: "mm-node-tool-label" }, isFrontier ? "WE CAN’T SEE THIS YET" : node.toolLabel || t.name)
-                    ),
-                    isFrontier
-                      ? h("span", { className: "mm-mono-chip", style: { fontSize: 9.5 } }, "NOT LINKED")
-                      : h(StatusPill, { status: node.status, compact: true })
-                  ),
-                  h("div", { className: "mm-node-title" }, node.title),
-                  h("div", { className: "mm-node-sub" }, node.subtitle),
-                  topMetrics.length > 0
-                    ? h(
-                        "div",
-                        { className: "mm-node-metrics" },
-                        topMetrics.map((m) =>
-                          h(
-                            "span",
-                            { key: m.label, className: "mm-metric-chip", title: `${m.label}: ${m.value}` },
-                            m.value
-                          )
-                        )
-                      )
-                    : null,
-                  h(
-                    "div",
-                    { className: "mm-node-meta" },
-                    node.externalId
-                      ? h("span", { className: "mm-mono-chip", title: node.externalId }, node.externalId)
-                      : node.attributes?.Owner
-                      ? h("span", { className: "mm-mono-chip" }, node.attributes.Owner)
-                      : node.connectionId
-                      ? h("span", { className: "mm-mono-chip", title: node.connectionId }, node.connectionHealth || "Unknown")
-                      : h("span"),
-                    noteCount > 0 ? h("span", { className: "mm-note-badge" }, `${noteCount} note${noteCount > 1 ? "s" : ""}`) : null
-                  )
-                ),
-                hasChildren &&
-                  h(
-                    "div",
-                    {
-                      className: "mm-expand-bar",
-                      onClick: (e) => {
-                        e.stopPropagation();
-                        toggleExpand(node.id);
-                        setSelected({ nodeId: node.id, childId: null });
-                        setSelectedEdgeId(null);
-                        setDebtQueueOpen(false);
-                        setUserFocused(true);
-                      },
-                    },
-                    h("span", null, `${node.children.length} ${node.expandableLabel || "items"}`),
-                    h(
-                      "span",
-                      { style: { display: "inline-flex", alignItems: "center", gap: 4 } },
-                      isExpanded ? "Collapse" : "Expand",
-                      h(SvgIcon, {
-                        paths: isExpanded ? "M6 15l6-6l6 6" : "M6 9l6 6l6-6",
-                        size: 13,
-                      })
-                    )
-                  ),
-                hasChildren &&
-                  isExpanded &&
-                  h(
-                    "div",
-                    { className: "mm-children-list" },
-                    node.children.map((child) => {
-                      const childSel = selected?.nodeId === node.id && selected?.childId === child.id;
-                      const cs = STATUS_META[normalizeStatus(child.status)] || STATUS_META.staged;
-                      return h(
-                        "div",
-                        {
-                          key: child.id,
-                          className: "mm-child-row",
-                          "data-selected": childSel,
-                          style: { height: CHILD_ROW_H, boxSizing: "border-box" },
-                          onClick: (e) => {
-                            e.stopPropagation();
-                            setSelected({ nodeId: node.id, childId: child.id });
-                            setSelectedEdgeId(null);
-                            setDebtQueueOpen(false);
-                            setUserFocused(true);
-                            setInspectorTab("overview");
-                          },
-                        },
-                        h(ToolBadge, { toolId: child.tool || node.tool, small: true }),
-                        h(
-                          "div",
-                          { className: "mm-child-copy" },
-                          h("div", { className: "mm-child-title" }, child.title),
-                          h("div", { className: "mm-child-meta" }, child.meta || child.externalId || "")
-                        ),
-                        h("span", {
-                          className: "mm-status-dot",
-                          title: cs.label,
-                          style: { background: cs.dot, width: 7, height: 7 },
-                        })
-                      );
-                    })
-                  )
-              );
-            })
-          ),
-
-          // Bottom-left Interactive Minimap + Legend
-          !route && h(
-            "div",
-            { className: "mm-hud-bottom" },
-            h(
+        { className: "mm-workspace", "data-compare": compareMode },
+        compareMode
+          ? h(
               "div",
-              {
-                className: "mm-minimap",
-                title: "Click anywhere to jump camera",
-                onClick: (e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const rx = (e.clientX - rect.left) / rect.width;
-                  const ry = (e.clientY - rect.top) / rect.height;
-                  const vp = viewportRef.current?.getBoundingClientRect();
-                  if (!vp) return;
-                  setCam((prev) => ({
-                    ...prev,
-                    x: vp.width / 2 - rx * layout.worldW * prev.scale,
-                    y: vp.height / 2 - ry * layout.worldH * prev.scale,
-                  }));
-                },
-              },
+              { className: "mm-compare-grid", "aria-label": "Side-by-side map comparison" },
               h(
-                "svg",
-                {
-                  width: "100%",
-                  height: "100%",
-                  viewBox: `0 0 ${layout.worldW} ${layout.worldH}`,
-                  preserveAspectRatio: "xMidYMid meet",
-                },
-                visibleNodes.map((n) => {
-                  const b = layout.positions.get(n.id);
-                  if (!b) return null;
-                  const m = STATUS_META[normalizeStatus(n.status)] || STATUS_META.live;
-                  return h("rect", {
-                    key: n.id,
-                    x: b.x,
-                    y: b.y,
-                    width: b.w,
-                    height: b.h,
-                    rx: 18,
-                    fill: selected?.nodeId === n.id ? "var(--accent-9, #5f55fa)" : m.dot,
-                    fillOpacity: selected?.nodeId === n.id ? 0.9 : 0.45,
-                  });
+                "section",
+                { className: "mm-compare-pane", "aria-label": "Left map pane" },
+                renderPaneBar("left"),
+                h(MapCanvasSurface, {
+                  graph,
+                  loading,
+                  route: null,
+                  mode,
+                  toolFilter,
+                  search,
+                  selected: activeSide === "left" ? selected : null,
+                  selectedEdgeId: activeSide === "left" ? selectedEdgeId : null,
+                  userFocused: activeSide === "left" && userFocused,
+                  expanded,
+                  relatedIds: activeSide === "right" ? relatedOnOther : null,
+                  compactHud: true,
+                  fitTrigger: leftFitTrigger,
+                  controllerRef: leftControllerRef,
+                  onScalePercentChange: setLeftScalePct,
+                  onSelectNode: handleSelectNodeOn("left"),
+                  onSelectEdge: handleSelectEdgeOn("left"),
+                  onToggleExpand: (id, force) => toggleExpandFor("left", id, force),
+                  onClearFocus: handleClearFocus,
+                  onClearScope: clearScope,
+                })
+              ),
+              h(
+                "section",
+                { className: "mm-compare-pane", "aria-label": "Right map pane" },
+                renderPaneBar("right"),
+                h(MapCanvasSurface, {
+                  graph: compareGraph,
+                  loading: compareLoading,
+                  route: null,
+                  mode,
+                  toolFilter,
+                  search,
+                  selected: activeSide === "right" ? selected : null,
+                  selectedEdgeId: activeSide === "right" ? selectedEdgeId : null,
+                  userFocused: activeSide === "right" && userFocused,
+                  expanded: compareExpanded,
+                  relatedIds: activeSide === "left" ? relatedOnOther : null,
+                  compactHud: true,
+                  fitTrigger: rightFitTrigger,
+                  controllerRef: rightControllerRef,
+                  onScalePercentChange: setRightScalePct,
+                  onSelectNode: handleSelectNodeOn("right"),
+                  onSelectEdge: handleSelectEdgeOn("right"),
+                  onToggleExpand: (id, force) => toggleExpandFor("right", id, force),
+                  onClearFocus: handleClearFocus,
+                  onClearScope: clearScope,
                 })
               )
-            ),
-            h(
-              "div",
-              { className: "mm-hud-card" },
-              ["live", "staged", "attention", "risk", "planned"].map((st) => {
-                const m = STATUS_META[st];
-                return h(
-                  "span",
-                  { key: st, style: { display: "inline-flex", alignItems: "center", gap: 5 } },
-                  h("span", { className: "mm-status-dot", style: { background: m.dot } }),
-                  h("span", null, m.label.split(" · ")[0])
-                );
-              })
             )
-          )
-        ),
+          : h(MapCanvasSurface, {
+              graph,
+              loading,
+              route,
+              mode,
+              toolFilter,
+              search,
+              selected,
+              selectedEdgeId,
+              userFocused,
+              expanded,
+              relatedIds: null,
+              compactHud: false,
+              fitTrigger: leftFitTrigger,
+              controllerRef: leftControllerRef,
+              onScalePercentChange: setLeftScalePct,
+              onSelectNode: handleSelectNodeOn("left"),
+              onSelectEdge: handleSelectEdgeOn("left"),
+              onToggleExpand: (id, force) => toggleExpandFor("left", id, force),
+              onClearFocus: handleClearFocus,
+              onClearScope: clearScope,
+            }),
 
         renderInspector()
       )

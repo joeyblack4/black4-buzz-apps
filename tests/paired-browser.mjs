@@ -58,9 +58,22 @@ try {
         test.reads++;
         if(test.mode==="slow")await new Promise(resolve=>test.release=resolve);
         if(test.mode==="deny")throw Error("Access denied");
+        const reqKey=args.mapKey||"primary";
+        const availableMaps=[
+          {mapKey:"primary",title:id+" private map",revision:4},
+          {mapKey:"blueprint",title:id+" v2 blueprint",revision:2}
+        ];
+        if(reqKey==="blueprint"){
+          if(test.mode==="deny-compare")throw Error("Access denied");
+          return reply({businessId:test.mode==="wrong"?"wrong":id,mapKey:"blueprint",title:id+" v2 blueprint",
+            revision:2,availableMaps,
+            nodes:[{id:"bp-router",title:id+" v2 router",laneId:"stage",status:"staged",externalId:"WF-SHARED-1",attributes:{Replaces:"sales"},children:[]},
+              {id:"bp-seq",title:"Follow-up sequence",laneId:"stage",status:"staged",children:[]}],
+            lanes:[{id:"stage",title:"Staged rollout"}],edges:[{id:"bp-e1",fromNodeId:"bp-router",toNodeId:"bp-seq",label:"Routes",status:"staged"}],notes:[]});
+        }
         return reply({businessId:test.mode==="wrong"?"wrong":id,mapKey:"primary",title:id+" private map",
-          revision:4,
-          nodes:[{id:"sales",name:id+" sales",title:id+" sales",laneId:"sales",status:"live",children:[],attributes:{"Path / Orders":1}},
+          revision:4,availableMaps,
+          nodes:[{id:"sales",name:id+" sales",title:id+" sales",laneId:"sales",status:"live",externalId:"WF-SHARED-1",children:[],attributes:{"Path / Orders":1}},
             {id:"ship",title:"Dispatch",laneId:"sales",status:"attention",attributes:{"Path / Orders":2,Owner:"Logistics",Decision:"Check dispatch"}}],
           lanes:[{id:"sales",title:"Operations"}],edges:[{id:"handoff",fromNodeId:"sales",toNodeId:"ship",label:"Order accepted",status:"planned"}],notes:[]});
       }
@@ -127,6 +140,30 @@ try {
   await expect("Black 4 Core required");
   await absent("Alpine");
   await page.evaluate(()=>test.restart());
+  await expect("Alpine private map");
+  // Multi-view switching & Side-by-side compare
+  await page.getByLabel("Map view").selectOption("blueprint");
+  await expect("Alpine v2 blueprint");
+  await page.getByLabel("Map view").selectOption("primary");
+  await expect("Alpine private map");
+  await button("Side by side").click();
+  await expect("Side-by-side compare");
+  await expect("Alpine v2 router");
+  await page.locator(".mm-compare-pane").first().getByText("Alpine sales",{exact:true}).click();
+  await expect("Related on Alpine v2 blueprint");
+  await page.locator(".mm-compare-pane").nth(1).getByText("Follow-up sequence",{exact:true}).click();
+  await button("Notes (0)").click();
+  await page.locator("textarea").fill("blueprint compare note");
+  await button("Save note").click();
+  await page.waitForFunction(()=>test.writes.length===2);
+  assert.equal(await page.evaluate(()=>test.writes[1].mapKey),"blueprint");
+  assert.equal(await page.evaluate(()=>test.writes[1].expectedRevision),2);
+  await button("Swap").click();
+  assert.equal(await page.getByLabel("Left map view").inputValue(),"blueprint");
+  assert.equal(await page.getByLabel("Right map view").inputValue(),"primary");
+  await button("Single view").click();
+  await expect("Alpine v2 blueprint");
+  await page.getByLabel("Map view").selectOption("primary");
   await expect("Alpine private map");
   await page.clock.install();
   await page.evaluate(()=>{test.polls=0;test.recheck("stall");test.recheck("stall")});

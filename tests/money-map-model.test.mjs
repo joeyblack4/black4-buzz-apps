@@ -219,3 +219,66 @@ it("wraps a long path without crossing the prior row or losing expanded children
   assert.equal(traceEdge(boxes[3],boxes[4]).arrow,"←");
   assert.equal(traceEdge(boxes[6],boxes[7]).arrow,"→");
 });
+
+import { listAvailableMaps, pickCompareMapKey, findRelatedNodeIds } from "../src/money-map/model.js";
+
+describe("Money Map multi-view switcher & side-by-side compare helpers", () => {
+  it("lists availableMaps deduplicated with primary first and live title/revision winning", () => {
+    const graph = {
+      businessId: "biz_meadowlark",
+      mapKey: "next-gen",
+      title: "Meadowlark · Next Gen (Live)",
+      revision: 6,
+      availableMaps: [
+        { mapKey: "next-gen", title: "Meadowlark · Next Gen (Stale)", revision: 5 },
+        { mapKey: "primary", title: "Meadowlark · Live Ops", revision: 12 },
+        { mapKey: "next-gen", title: "Duplicate", revision: 4 },
+        { mapKey: "  " },
+      ],
+    };
+    const maps = listAvailableMaps(graph);
+    assert.deepEqual(
+      maps.map((m) => [m.mapKey, m.title, m.revision]),
+      [
+        ["primary", "Meadowlark · Live Ops", 12],
+        ["next-gen", "Meadowlark · Next Gen (Live)", 6],
+      ]
+    );
+    assert.equal(pickCompareMapKey(maps, "primary"), "next-gen");
+    assert.equal(pickCompareMapKey(maps, "next-gen"), "primary");
+    assert.equal(pickCompareMapKey(maps, "primary", "primary"), "next-gen");
+    assert.equal(pickCompareMapKey([maps[0]], "primary"), null);
+  });
+
+  it("matches counterpart nodes across maps by ID, connectionId, externalId, child externalId, or explicit cross-ref", () => {
+    const rightGraph = {
+      nodes: [
+        { id: "shared-crm", tool: "hubspot", title: "Shared CRM", connectionId: "conn_crm_1" },
+        { id: "v2-router", tool: "hubspot", title: "V2 Router", externalId: "WF-900", attributes: { Replaces: "legacy-router" } },
+        { id: "v2-retire", tool: "hubspot", title: "Cutover list", children: [{ id: "c1", externalId: "WF-OLD-7" }] },
+        { id: "unrelated", tool: "slack", title: "Alerts", externalId: "SL-1" },
+      ],
+    };
+
+    // Match by connectionId
+    assert.deepEqual(
+      [...findRelatedNodeIds({ id: "crm-live", connectionId: "conn_crm_1" }, rightGraph)],
+      ["shared-crm"]
+    );
+    // Match by opposite side's Replaces attribute
+    assert.deepEqual(
+      [...findRelatedNodeIds({ id: "legacy-router", externalId: "WF-100" }, rightGraph)],
+      ["v2-router"]
+    );
+    // Match by child externalId
+    assert.deepEqual(
+      [...findRelatedNodeIds({ id: "old-bug", externalId: "WF-OLD-7" }, rightGraph)],
+      ["v2-retire"]
+    );
+    // No match
+    assert.deepEqual(
+      [...findRelatedNodeIds({ id: "other", externalId: "NONE" }, rightGraph)],
+      []
+    );
+  });
+});
