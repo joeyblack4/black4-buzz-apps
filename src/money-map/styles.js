@@ -1,4 +1,4 @@
-// Buzz-token-native scoped CSS for the Money Map canvas & inspector.
+// Buzz-token-native scoped CSS for the Business Map canvas & inspector.
 // Inherits Buzz's light and dark theme variables automatically.
 
 export const MONEY_MAP_CSS = `

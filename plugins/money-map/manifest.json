@@ -1,8 +1,8 @@
 {
   "id": "ai.black4.money-map",
-  "name": "Money Map",
+  "name": "Black 4 Business Map",
   "apiVersion": 1,
-  "description": "Live interactive map of how your business's websites, ads, forms, CRM workflows, emails, reps, fulfillment, warehouse, and ERP connect — shared by humans and Black 4 agents.",
+  "description": "Follow a customer journey across your tools. See what information moves, who takes over at each step, and where a handoff needs attention.",
   "updates": {
     "defaultEnabled": true
   }

@@ -1,4 +1,4 @@
-// Pure Money Map model helpers: status normalization, universal mode filtering,
+// Pure Business Map model helpers: status normalization, universal mode filtering,
 // dynamic tool counts, lineage walking, and agent reference formatting.
 
 export const STATUS_META = Object.freeze({
@@ -337,7 +337,7 @@ export function formatAgentRef(graph, node, child, toolName) {
   if (target.externalId) parts.push(`externalId: ${target.externalId}`);
   if (node?.connectionId) parts.push(`connectionId: ${node.connectionId}`);
   parts.push(`status: ${normalizeStatus(target.status)}`);
-  return `[Money Map · ${graph.businessName || graph.businessId}] ${target.title} (${toolName || target.tool}, ${parts.join(", ")})`;
+  return `[Business Map · ${graph.businessName || graph.businessId}] ${target.title} (${toolName || target.tool}, ${parts.join(", ")})`;
 }
 
 // A route is an ordered reading guide. Only an explicit edge establishes a handoff.
@@ -382,6 +382,11 @@ export function mapDecisions(graph) {
   return [...groups.values()].sort((a,b) => a.priority - b.priority);
 }
 
+// Older maps and the current API use this default. Preserve all custom titles in storage.
+export function mapDisplayTitle(title) {
+  return title === "Money Map" ? "Business Map" : title;
+}
+
 /** Build a deduplicated, ordered list of available map views for a business (`primary` first). */
 export function listAvailableMaps(graph) {
   const byKey = new Map();
@@ -390,7 +395,7 @@ export function listAvailableMaps(graph) {
     if (!key) continue;
     byKey.set(key, {
       mapKey: key,
-      title: String(item.title || key),
+      title: String(mapDisplayTitle(item.title) || key),
       revision: item.revision ?? null,
       updatedAt: item.updatedAt || null,
     });
@@ -400,7 +405,7 @@ export function listAvailableMaps(graph) {
     const prev = byKey.get(activeKey);
     byKey.set(activeKey, {
       mapKey: activeKey,
-      title: String(graph.title || prev?.title || activeKey),
+      title: String(mapDisplayTitle(graph.title) || prev?.title || activeKey),
       revision: graph.revision ?? prev?.revision ?? null,
       updatedAt: graph.updatedAt || prev?.updatedAt || null,
     });

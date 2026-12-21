@@ -1,4 +1,4 @@
-// Money Map (ai.black4.money-map) — Entry Point & Workspace Canvas
+// Business Map (ai.black4.money-map) — Entry Point & Workspace Canvas
 // Shared optional Black 4 Buzz plugin over Core's `black4App` bridge.
 
 export const inject = ["react", "pages", "relay"];
@@ -111,6 +111,17 @@ export function apply(ctx) {
     const [cam, setCam] = useState({ x: 24, y: 20, scale: 0.78 });
     const [panning, setPanning] = useState(false);
     const panOriginRef = useRef(null);
+    const [traceWidth, setTraceWidth] = useState(0);
+    React.useLayoutEffect(() => {
+      const viewport = viewportRef.current;
+      if (!route || !viewport) return;
+      const measure = () => setTraceWidth(viewport.clientWidth);
+      measure();
+      const observer = new ResizeObserver(measure);
+      observer.observe(viewport);
+      return () => observer.disconnect();
+    }, [route]);
+    const columns = traceWidth >= 900 ? 3 : traceWidth >= 590 ? 2 : 1;
     const fitKeyRef = useRef(null);
     const lastPctRef = useRef(78);
 
@@ -142,16 +153,16 @@ export function apply(ctx) {
     const layout = useMemo(
       () =>
         route
-          ? traceLayout(visibleNodes, expanded)
+          ? traceLayout(visibleNodes, expanded, columns)
           : computeLayout(
               graph?.lanes?.filter((l) => visibleNodes.some((n) => n.laneId === l.id)),
               visibleNodes,
               expanded
             ),
-      [graph?.lanes, visibleNodes, expanded, route]
+      [graph?.lanes, visibleNodes, expanded, route, columns]
     );
 
-    const fitToView = useCallback(() => {
+    const fitToView = useCallback((reading = false) => {
       const el = viewportRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
@@ -160,19 +171,25 @@ export function apply(ctx) {
       const sx = (rect.width - pad * 2) / Math.max(layout.worldW, 600);
       const sy = (rect.height - pad * 2) / Math.max(layout.worldH, 400);
       const minScale = compactHud ? 0.2 : 0.42;
-      const scale = Math.max(minScale, Math.min(0.95, Math.min(sx, sy)));
+      // Start a path at a readable size. The zoom percentage still fits the whole path.
+      const scale = route && reading
+        ? Math.min(1, (rect.width - 16) / layout.worldW)
+        : Math.max(route ? 0.1 : minScale, Math.min(0.95, Math.min(sx, sy)));
       const x = Math.max(12, (rect.width - layout.worldW * scale) / 2);
       const y = Math.max(12, (rect.height - layout.worldH * scale) / 2);
       setCam({ x, y, scale });
-    }, [layout.worldW, layout.worldH, compactHud]);
+    }, [layout.worldW, layout.worldH, compactHud, route]);
 
     useEffect(() => {
-      if (fitTrigger && fitKeyRef.current !== fitTrigger && viewportRef.current) {
-        fitKeyRef.current = fitTrigger;
-        const id = requestAnimationFrame(() => fitToView());
+      const key = route ? [fitTrigger, traceWidth].join("/") : fitTrigger;
+      if (fitTrigger && fitKeyRef.current !== key && viewportRef.current) {
+        const id = requestAnimationFrame(() => {
+          fitKeyRef.current = key;
+          fitToView(true);
+        });
         return () => cancelAnimationFrame(id);
       }
-    }, [fitTrigger, fitToView]);
+    }, [fitTrigger, fitToView, route, traceWidth]);
 
     const ensureNodeVisible = useCallback(
       (nodeId) => {
@@ -302,7 +319,13 @@ export function apply(ctx) {
       const el = viewportRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      if (e.ctrlKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+      if (route && !e.ctrlKey && !e.metaKey) {
+        setCam((prev) => {
+          const spare = rect.height - layout.worldH * prev.scale;
+          const y = spare >= 24 ? spare / 2 : Math.max(spare - 12, Math.min(12, prev.y - e.deltaY));
+          return { ...prev, x: prev.x - e.deltaX, y };
+        });
+      } else if (e.ctrlKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
         const factor = e.deltaY < 0 ? 1.09 : 0.92;
@@ -778,7 +801,7 @@ export function apply(ctx) {
   }
 
   // -------------------------------------------------------------------------
-  // Main Money Map Workspace Component
+  // Main Business Map Workspace Component
   // -------------------------------------------------------------------------
   function MoneyMapPage() {
     const bridge = useSyncExternalStore(
@@ -803,7 +826,7 @@ export function apply(ctx) {
             h(
               "div",
               { className: "mm-sub", style: { whiteSpace: "normal", lineHeight: 1.45 } },
-              "Money Map shares sign-in, business context, and live connections with Black 4 Core. Install or update Black 4 Core (with the black4App bridge) and reload."
+              "Install or update Black 4 Core, then reload Business Map. Core provides your sign-in and business connections."
             )
           )
         )
@@ -829,7 +852,7 @@ export function apply(ctx) {
               { className: "mm-sub", style: { whiteSpace: "normal", lineHeight: 1.45 } },
               bridge.status === "starting"
                 ? "Connecting to Black 4…"
-                : "Sign in through Black 4 Core to view and collaborate on your business's live Money Map."
+                : "Sign in through Black 4 Core to open Business Map."
             ),
             bridge.SignInPrompt ? h(bridge.SignInPrompt) : null
           )
@@ -838,7 +861,7 @@ export function apply(ctx) {
     }
 
     if (!bridge.activeBusinessId || !bridge.moneyMapAccess) {
-      return message("Map access required", "Select a business with Money Map access in Black 4 Core. If you just received access, reconnect Core.");
+      return message("Map access required", "In Black 4 Core, select a business where you have map access. If you just received access, reconnect Core.");
     }
     // Remount even on a same-business account change or an A → B → A switch.
     return h(GrantedVisit, { key: bridge.visit, bridge });
@@ -926,8 +949,11 @@ export function apply(ctx) {
     const [activeSide, setActiveSide] = useState("left");
     const [knownMaps, setKnownMaps] = useState([]);
 
-    const [graph, setGraph] = useState(null);
-    const [compareGraph, setCompareGraph] = useState(null);
+    const [leftData, setGraph] = useState(null);
+    const [rightData, setCompareGraph] = useState(null);
+    // A changed selector must never display or mutate the previous map while loading.
+    const graph = leftData?.mapKey === mapKey ? leftData : null;
+    const compareGraph = compareMode && rightData?.mapKey === compareMapKey ? rightData : null;
     const [loading, setLoading] = useState(false);
     const [compareLoading, setCompareLoading] = useState(false);
     const [syncing, setSyncing] = useState(false);
@@ -988,7 +1014,7 @@ export function apply(ctx) {
             deny();
             return;
           }
-          setGraph(data);
+          setGraph({ ...data, title: mapDisplayTitle(data.title) });
           mergeKnownMaps(data);
           if (!preserveSelection) {
             const initExp = {};
@@ -1035,7 +1061,7 @@ export function apply(ctx) {
             deny();
             return;
           }
-          setCompareGraph(data);
+          setCompareGraph({ ...data, title: mapDisplayTitle(data.title) });
           mergeKnownMaps(data);
           if (!preserveExpanded) {
             const initExp = {};
@@ -1094,7 +1120,7 @@ export function apply(ctx) {
       }
     }, [compareMode, availableMaps.length]);
 
-    const activeGraph = compareMode && activeSide === "right" ? compareGraph || graph : graph;
+    const activeGraph = compareMode && activeSide === "right" ? compareGraph : graph;
     const otherGraph = compareMode ? (activeSide === "right" ? graph : compareGraph) : null;
 
     useEffect(() => setDraftNote(""), [activeSide, activeGraph?.mapKey, selected?.nodeId, selected?.childId]);
@@ -1208,6 +1234,8 @@ export function apply(ctx) {
       const targetGraph = targetSide === "right" ? compareGraph : graph;
       const targetKey = targetGraph?.mapKey || (targetSide === "right" ? compareMapKey : mapKey);
       if (!canEdit || !targetGraph || appClient.getSnapshot() !== bridge || !businessId || syncing) return;
+      const sequence = targetSide === "right" ? compareLoadSeqRef : loadSeqRef;
+      const started = sequence.current;
       setSyncing(true);
       setNotice(null);
       try {
@@ -1217,6 +1245,7 @@ export function apply(ctx) {
           action: "sync_connections",
           expectedRevision: targetGraph.revision,
         });
+        if (sequence.current !== started) return;
         setNotice(res?.summary || "Synced live Black 4 connections.");
         if (targetSide === "right") {
           await loadCompareMap(businessId, targetKey, { preserveExpanded: true });
@@ -1238,6 +1267,8 @@ export function apply(ctx) {
       }
       const targetSide = compareMode ? activeSide : "left";
       const targetKey = activeGraph.mapKey;
+      const sequence = targetSide === "right" ? compareLoadSeqRef : loadSeqRef;
+      const started = sequence.current;
       setSavingNote(true);
       try {
         await appClient.call("update_money_map", {
@@ -1248,7 +1279,8 @@ export function apply(ctx) {
           expectedRevision: activeGraph.revision,
           noteText: selectedChild ? `[${selectedChild.id}] ${text}` : text,
         });
-        setDraftNote("");
+        if (sequence.current !== started) return;
+        setDraftNote((draft) => draft.trim() === text ? "" : draft);
         if (targetSide === "right") {
           await loadCompareMap(businessId, targetKey, { preserveExpanded: true });
         } else {
@@ -1383,14 +1415,14 @@ export function apply(ctx) {
           h(
             "div",
             null,
-            h("strong", null, "Account"),
+            h("strong", null, "Connection"),
             h(
               "span",
               null,
-              [source.displayName, source.health, source.accessLevel?.replaceAll("_", " ")].filter(Boolean).join(" · ")
+              [source.displayName, source.health, canEdit && source.accessLevel?.replaceAll("_", " ")].filter(Boolean).join(" · ")
             )
           ),
-        h(
+        canEdit && h(
           "div",
           { className: "mm-jumps" },
           h("button", { type: "button", className: "mm-btn", onClick: () => openCore("tools", node.connectionId) }, "Tools"),
@@ -1495,7 +1527,7 @@ export function apply(ctx) {
         const isGapEdge = edge.kind === "gap" || normalizeStatus(edge.status) === "planned" || isFrontierNode(toNode);
         return h(
           "aside",
-          { className: "mm-inspector", "aria-label": "Handoff inspector" },
+          { className: "mm-inspector", key: "edge-" + edge.id, "aria-label": "Handoff inspector" },
           h(
             "div",
             { className: "mm-insp-head" },
@@ -1600,7 +1632,7 @@ export function apply(ctx) {
 
       return h(
         "aside",
-        { className: "mm-inspector", "aria-label": "Object inspector" },
+        { className: "mm-inspector", key: JSON.stringify([inspSide, inspGraph.mapKey, selectedNode.id, selectedChild?.id]), "aria-label": "Object inspector" },
         h(
           "div",
           { className: "mm-insp-head" },
@@ -2059,8 +2091,12 @@ export function apply(ctx) {
     }
 
     // -----------------------------------------------------------------------
-    // Render Full Money Map Workspace
+    // Render Full Business Map Workspace
     // -----------------------------------------------------------------------
+    const savedAt = Date.parse(graph?.updatedAt);
+    const savedDate = Number.isFinite(savedAt) ? new Date(savedAt).toLocaleDateString(undefined, {
+      year: "numeric", month: "short", day: "numeric",
+    }) : null;
     const hasMultipleMaps = availableMaps.length > 1;
     const inspectorOpen = Boolean(debtQueueOpen || selectedEdgeId || selectedNode);
     const leftFitTrigger = graph
@@ -2199,8 +2235,9 @@ export function apply(ctx) {
             h(
               "div",
               { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
-              h("span", { className: "mm-title" }, compareMode ? "Side-by-side compare" : graph?.title || "Money Map"),
-              h("span", { className: "mm-mono-chip" }, businessName || businessId),
+              h("span", { className: "mm-title" }, compareMode ? "Side-by-side compare" : graph?.title || "Business Map"),
+              (!graph?.title?.startsWith((businessName || businessId) + " · ") || compareMode) && h("span", { className: "mm-mono-chip" }, businessName || businessId),
+              !canEdit && h("span", { className: "mm-mono-chip" }, "View only"),
               !compareMode && frontierSummary.total > 0
                 ? h(
                     "span",
@@ -2216,7 +2253,9 @@ export function apply(ctx) {
                 ? `${graph?.title || mapKey} vs ${compareGraph?.title || compareMapKey || "…"}`
                 : loading && !graph
                 ? "Loading live map from Platform Control…"
-                : `${counts.nodes} cards · ${counts.children} details · ${graph?.edges?.length || 0} links${graph?.persisted === false ? " · starter map" : ""}`
+                : route
+                ? [`${route.steps.length} steps`, savedDate && "Saved " + savedDate, "Select → for a handoff or ? for a gap"].filter(Boolean).join(" · ")
+                : [`${counts.nodes} cards · ${counts.children} details · ${graph?.edges?.length || 0} links`, graph?.persisted === false ? "Starter map" : savedDate && "Saved " + savedDate].filter(Boolean).join(" · ")
             )
           ),
           hasMultipleMaps
@@ -2283,9 +2322,9 @@ export function apply(ctx) {
                 key: m.id,
                 type: "button",
                 role: "tab",
-                "aria-selected": mode === m.id,
+                "aria-selected": !route && mode === m.id,
                 className: "mm-seg-btn",
-                "data-active": mode === m.id,
+                "data-active": !route && mode === m.id,
                 onClick: () => {
                   clearScope();
                   setMode(m.id);
@@ -2382,7 +2421,7 @@ export function apply(ctx) {
                 type: "button",
                 className: "mm-btn",
                 onClick: () => leftControllerRef.current?.fitToView(),
-                title: "Fit entire Money Map to view",
+                title: "Fit the entire map to view",
                 style: { minWidth: 54, fontVariantNumeric: "tabular-nums" },
               },
               `${leftScalePct}%`
@@ -2407,7 +2446,7 @@ export function apply(ctx) {
                 className: "mm-btn",
                 disabled: syncing,
                 onClick: () => void handleSyncConnections(compareMode ? activeSide : "left"),
-                title: "Sync live Black 4 connections & warehouse onto this Money Map",
+                title: "Sync Black 4 connections and warehouse data to this map",
               },
               syncing ? "Syncing…" : "Sync connections"
             ),
@@ -2423,7 +2462,7 @@ export function apply(ctx) {
                   void loadCompareMap(businessId, compareMapKey, { preserveExpanded: true });
                 }
               },
-              title: "Reload latest Money Map from Platform Control",
+              title: "Reload the latest saved map",
             },
             loading || compareLoading ? "Loading…" : "Refresh"
           )
@@ -2518,7 +2557,7 @@ export function apply(ctx) {
             h("option", { value: "" }, "All paths"),
             routes.map((r) => h("option", { key: r.label, value: r.label }, r.label))
           ),
-          !route && h("span", null, "Choose a path to trace the steps. Each ? marks a gap."),
+          !route && h("span", null, "Choose a path to follow the handoffs."),
           route?.steps.map((node, i, steps) => {
             const link = i && graph.edges?.find((e) => edgeFrom(e) === steps[i - 1].id && edgeTo(e) === node.id);
             return h(
@@ -2532,10 +2571,11 @@ export function apply(ctx) {
                         type: "button",
                         className: "mm-handoff",
                         title: link.summary || link.label,
+                        "aria-pressed": selectedEdgeId === link.id,
                         "aria-label": "Inspect handoff to " + node.title,
                         onClick: () => focusEdgeOnSide("left", link.id),
                       },
-                      link.kind === "gap" || link.status === "planned" ? "?" : "→"
+                      link.kind === "gap" || normalizeStatus(link.status) === "planned" || isFrontierNode(node) ? "?" : "→"
                     )
                   : h("span", { title: "No direct link recorded" }, "⋯")),
               h(
@@ -2645,7 +2685,7 @@ export function apply(ctx) {
 
   ctx.pages.register({
     id: "map",
-    title: "Money Map",
+    title: "Business Map",
     primary: true,
     layout: "workspace",
     component: MoneyMapPage,
