@@ -93,6 +93,23 @@ try {
   await expect("Black 4 Core required");
   await page.evaluate(()=>test.restart());
   await expect("Alpine private map");
+  // A quick drag can move and let go before React applies the moves. The map must
+  // keep the last position instead of reading a drag start that is already cleared.
+  const dragged = await page.evaluate(async ()=>{
+    const canvas=document.querySelector(".mm-world").parentElement;
+    const at=()=>{const m=new DOMMatrix(document.querySelector(".mm-world").style.transform);return [Math.round(m.e),Math.round(m.f)]};
+    const box=canvas.getBoundingClientRect(), x=box.right-40, y=box.top+40;
+    const send=(type,dx,dy)=>canvas.dispatchEvent(new PointerEvent(type,{bubbles:true,button:0,pointerId:1,clientX:x+dx,clientY:y+dy}));
+    const settle=()=>new Promise(resolve=>setTimeout(resolve,100));
+    canvas.setPointerCapture=()=>{};
+    const from=at();
+    send("pointerdown",0,0);await settle();
+    send("pointermove",-10,5);send("pointermove",-30,15);send("pointermove",-60,25);send("pointerup",-60,25);
+    await settle();
+    return document.querySelector(".mm-world") ? {from,to:at()} : {from,to:null};
+  });
+  assert.deepEqual(errors,[],"a quick drag must not crash the map");
+  assert.deepEqual(dragged.to,[dragged.from[0]-60,dragged.from[1]+25]);
   await page.setViewportSize({width:920,height:740});
   await page.waitForFunction(()=>document.querySelector(".mm-world")?.style.transform.includes("scale(1)"));
   await page.getByText(/Saved .*Select → for a handoff/).waitFor();

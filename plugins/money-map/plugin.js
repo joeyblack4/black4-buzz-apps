@@ -2610,11 +2610,15 @@ export function apply(ctx) {
     };
 
     const onPointerMoveCanvas = (e) => {
-      if (!panning || !panOriginRef.current) return;
-      const dx = e.clientX - panOriginRef.current.sx;
-      const dy = e.clientY - panOriginRef.current.sy;
-      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) panOriginRef.current.moved = true;
-      setCam((prev) => ({ ...prev, x: panOriginRef.current.cx + dx, y: panOriginRef.current.cy + dy }));
+      const origin = panOriginRef.current;
+      if (!panning || !origin) return;
+      const dx = e.clientX - origin.sx;
+      const dy = e.clientY - origin.sy;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) origin.moved = true;
+      // React can run this updater after pointer-up clears the ref, so never read the ref inside it.
+      const x = origin.cx + dx;
+      const y = origin.cy + dy;
+      setCam((prev) => ({ ...prev, x, y }));
     };
 
     const onPointerUpCanvas = () => {
